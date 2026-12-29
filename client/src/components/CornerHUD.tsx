@@ -143,22 +143,32 @@ export const CornerHUD: React.FC<CornerHUDProps> = ({
               淨值 {formatHKD(netWorth)}
             </div>
 
-            <div className="flex items-center justify-between mt-1">
-              <div className="flex items-center gap-1.5 text-[10px] text-[#F4EFE6]/70 tabular-nums">
+            <div className="flex items-center justify-between mt-1 gap-1">
+              <div className="flex items-center gap-1.5 text-[10px] text-[#F4EFE6]/70 tabular-nums flex-wrap">
                 <span className="inline-flex items-center gap-0.5">
                   <Building2 className="w-3 h-3 text-[#C5A059]" />
                   {propertyCount}
                 </span>
-                {player.inJail && (
+                {player.inJail && !player.isBankrupt && (
                   <span className="inline-flex items-center gap-0.5 text-[#F87171]">
                     <Lock className="w-2.5 h-2.5" />
                     赤柱
                   </span>
                 )}
-                {player.isBot && (
+                {player.isBot && !player.isBankrupt && (
                   <span className="inline-flex items-center gap-0.5 text-[#C5A059]">
                     <Bot className="w-2.5 h-2.5" />
                     AI
+                  </span>
+                )}
+                {!player.connected && !player.isBot && !player.isBankrupt && (
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#C0392B]/25 border border-[#F87171]/45 text-[#FECACA] text-[9px] font-medium whitespace-nowrap">
+                    已離線 · 托管中
+                  </span>
+                )}
+                {player.isBankrupt && (
+                  <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-white/10 text-[#F4EFE6]/70 text-[9px]">
+                    已出局
                   </span>
                 )}
               </div>
@@ -167,7 +177,7 @@ export const CornerHUD: React.FC<CornerHUDProps> = ({
                 <button
                   type="button"
                   onClick={onToggleAutoPlay}
-                  className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${
+                  className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors cursor-pointer shrink-0 ${
                     player.isAutoPlay
                       ? 'bg-[#C5A059] text-[#1E1B18] border-[#C5A059] font-semibold'
                       : 'bg-transparent text-[#F4EFE6]/75 border-[#C5A059]/40 hover:border-[#C5A059]'

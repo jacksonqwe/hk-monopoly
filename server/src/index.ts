@@ -138,6 +138,40 @@ io.on('connection', (socket) => {
   );
 
   socket.on(
+    'kick_player',
+    (
+      payload: { roomId: string; playerId: string; targetId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const res = room.kickPlayer(payload.playerId, payload.targetId);
+      if (res.ok && res.kickedSocketId) {
+        const kickedSocket = io.sockets.sockets.get(res.kickedSocketId);
+        if (kickedSocket) {
+          kickedSocket.leave(room.state.roomId);
+          kickedSocket.emit('kicked_from_room', { reason: '你已被房主移出房間' });
+        }
+      }
+      callback?.({ ok: res.ok, error: res.error });
+    }
+  );
+
+  socket.on(
+    'leave_room',
+    (
+      payload: { roomId: string; playerId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: true });
+      socket.leave(room.state.roomId);
+      const res = room.leaveRoom(payload.playerId);
+      callback?.({ ok: res.ok, error: res.error });
+    }
+  );
+
+  socket.on(
     'start_game',
     (payload: { roomId: string; playerId: string }, callback?: (res: { ok: boolean; error?: string }) => void) => {
       const room = roomManager.getRoom(payload.roomId);

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Check, Copy, Link2, Play, Plus, Trash2, Users } from 'lucide-react';
+import { Bot, Check, Copy, Link2, Play, Plus, UserMinus, Users, WifiOff } from 'lucide-react';
 import { PAWN_PRESETS } from '@shared/boardData';
 import { PawnEmblem, RoomState } from '@shared/types';
 import { BauhiniaWatermark, ChessPawnSvg } from './SvgIcons';
@@ -13,7 +13,7 @@ interface LobbyProps {
   onJoinRoom: (roomId: string, name: string, emblem: PawnEmblem) => void;
   onSelectEmblem: (emblem: PawnEmblem) => void;
   onAddBot: () => void;
-  onRemoveBot: (botId: string) => void;
+  onKickPlayer: (targetId: string) => void;
   onStartGame: () => void;
   onLeave: () => void;
 }
@@ -27,7 +27,7 @@ export const Lobby: React.FC<LobbyProps> = ({
   onJoinRoom,
   onSelectEmblem,
   onAddBot,
-  onRemoveBot,
+  onKickPlayer,
   onStartGame,
   onLeave,
 }) => {
@@ -155,20 +155,32 @@ export const Lobby: React.FC<LobbyProps> = ({
                   <div className="flex items-center gap-2 min-w-0">
                     <ChessPawnSvg emblem={p.emblem} color={p.color} className="w-6 h-6 shrink-0" />
                     <div className="min-w-0">
-                      <div className="font-serif-hk font-bold text-sm truncate">{p.name}</div>
+                      <div className="font-serif-hk font-bold text-sm truncate flex items-center gap-1">
+                        <span className="truncate">{p.name}</span>
+                        {!p.connected && !p.isBot && (
+                          <WifiOff className="w-3 h-3 text-[#C0392B] shrink-0" />
+                        )}
+                      </div>
                       <div className="text-[10px] text-[#1E1B18]/55">
-                        {p.id === roomState.hostId ? '房主' : p.isBot ? '電腦托管' : '玩家'}
+                        {p.id === roomState.hostId
+                          ? '房主'
+                          : p.isBot
+                            ? '電腦托管'
+                            : !p.connected
+                              ? '已離線（10秒後移出）'
+                              : '玩家'}
                       </div>
                     </div>
                   </div>
-                  {isHost && p.isBot && (
+                  {isHost && p.id !== playerId && (
                     <button
                       type="button"
-                      onClick={() => onRemoveBot(p.id)}
-                      className="text-[#1E1B18]/45 hover:text-[#C0392B] p-1 cursor-pointer"
-                      title="移除 AI"
+                      onClick={() => onKickPlayer(p.id)}
+                      className="text-[#1E1B18]/50 hover:text-[#C0392B] hover:bg-[#C0392B]/10 rounded px-1.5 py-1 text-[10px] flex items-center gap-0.5 transition-colors cursor-pointer shrink-0"
+                      title={`移除 ${p.name}`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <UserMinus className="w-3.5 h-3.5" />
+                      <span>移除</span>
                     </button>
                   )}
                 </div>

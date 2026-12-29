@@ -79,6 +79,13 @@ export function useSocket() {
       setRoomState(state);
     });
 
+    socket.on('kicked_from_room', (payload: { reason?: string }) => {
+      saveSession(null);
+      setRoomState(null);
+      setPlayerId(null);
+      setError(payload?.reason || '你已被房主移出房間');
+    });
+
     return () => {
       socket.disconnect();
     };
@@ -119,11 +126,17 @@ export function useSocket() {
   }, []);
 
   const leaveSession = useCallback(() => {
+    if (socketRef.current && roomState && playerId) {
+      socketRef.current.emit('leave_room', {
+        roomId: roomState.roomId,
+        playerId,
+      });
+    }
     saveSession(null);
     setRoomState(null);
     setPlayerId(null);
     setError(null);
-  }, []);
+  }, [roomState, playerId]);
 
   const emitAction = useCallback(
     (event: string, extra?: Record<string, unknown>) => {
@@ -154,6 +167,7 @@ export function useSocket() {
     selectEmblem: (emblem: PawnEmblem) => emitAction('select_emblem', { emblem }),
     addBot: () => emitAction('add_bot'),
     removeBot: (botId: string) => emitAction('remove_bot', { botId }),
+    kickPlayer: (targetId: string) => emitAction('kick_player', { targetId }),
     startGame: () => emitAction('start_game'),
     rollDice: () => emitAction('roll_dice'),
     payBail: () => emitAction('pay_bail'),

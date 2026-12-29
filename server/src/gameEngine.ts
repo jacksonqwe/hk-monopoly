@@ -53,16 +53,20 @@ export class GameRoom {
   private auctionTimer: ReturnType<typeof setTimeout> | null = null;
   private botAuctionTimer: ReturnType<typeof setTimeout> | null = null;
   private casinoTimer: ReturnType<typeof setTimeout> | null = null;
+  private lobbyDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextMarketNewsTurn = 4;
   private onBroadcast: (roomId: string, state: RoomState) => void;
+  private onRoomEmpty?: (roomId: string) => void;
 
   constructor(
     roomId: string,
     hostPlayer: { id: string; name: string; emblem: PawnEmblem; socketId: string },
     onBroadcast: (roomId: string, state: RoomState) => void,
-    turnDurationMs: number = TURN_DURATION_MS
+    turnDurationMs: number = TURN_DURATION_MS,
+    onRoomEmpty?: (roomId: string) => void
   ) {
     this.onBroadcast = onBroadcast;
+    this.onRoomEmpty = onRoomEmpty;
     const preset = PAWN_PRESETS.find((p) => p.id === hostPlayer.emblem) ?? PAWN_PRESETS[0];
 
     this.state = {
@@ -195,16 +199,169 @@ export class GameRoom {
     return { ok: true };
   }
 
+  public getSocketIdByPlayer(playerId: string): string | undefined {
+    return this.socketByPlayerId.get(playerId);
+  }
+
   public removeBot(requesterId: string, botId: string): { ok: boolean; error?: string } {
+    return this.kickPlayer(requesterId, botId);
+  }
+
+  public kickPlayer(
+    requesterId: string,
+    targetId: string
+  ): { ok: boolean; kickedSocketId?: string; error?: string } {
     if (requesterId !== this.state.hostId || this.state.phase !== 'LOBBY') {
-      return { ok: false, error: '無法移除' };
+      return { ok: false, error: '只有房主可在大廳移除玩家' };
     }
-    const idx = this.state.players.findIndex((p) => p.id === botId && p.isBot);
-    if (idx === -1) return { ok: false, error: '找不到該電腦對手' };
+    if (targetId === requesterId) {
+      return { ok: false, error: '無法移除自己' };
+    }
+    const idx = this.state.players.findIndex((p) => p.id === targetId);
+    if (idx === -1) return { ok: false, error: '找不到該玩家' };
+
+    const target = this.state.players[idx];
+    const kickedSocketId = this.socketByPlayerId.get(targetId);
+    this.clearLobbyDisconnectTimer(targetId);
+    this.socketByPlayerId.delete(targetId);
     this.state.players.splice(idx, 1);
     this.state.players.forEach((p, i) => (p.seatIndex = i));
+    this.setToast(`房主已將 ${target.name} 移出房間`, 'neutral');
     this.broadcast();
+    return { ok: true, kickedSocketId };
+  }
+
+  public leaveRoom(playerId: string): { ok: boolean; roomDeleted?: boolean; error?: string } {
+    const idx = this.state.players.findIndex((p) => p.id === playerId);
+    if (idx === -1) return { ok: false, error: '找不到玩家' };
+
+    const player = this.state.players[idx];
+    this.clearLobbyDisconnectTimer(playerId);
+    this.socketByPlayerId.delete(playerId);
+
+    // Case 1: Leaving while in LOBBY
+    if (this.state.phase === 'LOBBY') {
+      const deleted = this.removeLobbyPlayer(playerId, `${player.name} 已離開房間`);
+      return { ok: true, roomDeleted: deleted };
+    }
+
+    // Case 2: Leaving after GAME_OVER
+    if (this.state.phase === 'GAME_OVER') {
+      player.connected = false;
+      const anyHumanConnected = this.state.players.some((p) => !p.isBot && p.connected);
+      if (!anyHumanConnected) {
+        this.destroy();
+        this.onRoomEmpty?.(this.state.roomId);
+        return { ok: true, roomDeleted: true };
+      }
+      this.broadcast();
+      return { ok: true };
+    }
+
+    // Case 3: Explicit forfeit & leave during active match (認輸並離開)
+    if (player.isBankrupt) {
+      player.connected = false;
+      this.broadcast();
+      return { ok: true };
+    }
+
+    const wasActiveTurn = this.getActivePlayer()?.id === playerId;
+    player.isBankrupt = true;
+    player.connected = false;
+    player.isAutoPlay = false;
+    player.cash = 0;
+    player.holdings = {};
+
+    // Liquidate / return all owned properties to the bank
+    for (const [tileIdStr, prop] of Object.entries(this.state.properties)) {
+      if (prop.ownerId === playerId) {
+        delete this.state.properties[Number(tileIdStr)];
+      }
+    }
+
+    this.setToast(`${player.name} 認輸並離開遊戲，名下物業已歸還銀行`, 'crimson');
+
+    // Check if only <= 1 solvent player remains -> immediate Game Over
+    const alive = this.state.players.filter((p) => !p.isBankrupt);
+    if (alive.length <= 1) {
+      this.clearAllTimers();
+      this.state.auction = null;
+      this.state.pendingAction = null;
+      this.state.phase = 'GAME_OVER';
+      this.state.winnerId = alive[0]?.id ?? null;
+      this.state.turnExpiresAt = null;
+      if (alive[0]) {
+        this.setToast(`恭喜 ${alive[0].name} 成為新一代香江大亨！`, 'gold');
+      }
+      this.broadcast();
+      return { ok: true };
+    }
+
+    // Handle active auction cleanly if the forfeiting player was in it
+    if (this.state.phase === 'AUCTION' && this.state.auction) {
+      if (this.state.auction.highestBidderId === playerId) {
+        // Clear their invalid winning bid so remaining players can bid or auction resolves cleanly
+        this.state.auction.highestBidderId = null;
+        this.state.auction.currentBid = this.state.auction.startingBid;
+      }
+      if (!this.state.auction.foldedPlayerIds.includes(playerId)) {
+        this.state.auction.foldedPlayerIds.push(playerId);
+      }
+      const activeBidders = this.state.players.filter(
+        (p) => !p.isBankrupt && !this.state.auction!.foldedPlayerIds.includes(p.id)
+      );
+      if (
+        activeBidders.length === 0 ||
+        (activeBidders.length === 1 && this.state.auction.highestBidderId === activeBidders[0].id)
+      ) {
+        this.resolveAuction();
+        return { ok: true };
+      }
+      this.broadcast();
+      return { ok: true };
+    }
+
+    if (wasActiveTurn) {
+      this.advanceToNextPlayer();
+    } else {
+      this.broadcast();
+    }
     return { ok: true };
+  }
+
+  private removeLobbyPlayer(playerId: string, toastMessage: string): boolean {
+    const idx = this.state.players.findIndex((p) => p.id === playerId);
+    if (idx === -1) return false;
+
+    this.clearLobbyDisconnectTimer(playerId);
+    this.socketByPlayerId.delete(playerId);
+    this.state.players.splice(idx, 1);
+    this.state.players.forEach((p, i) => (p.seatIndex = i));
+
+    const remainingHumans = this.state.players.filter((p) => !p.isBot);
+    if (remainingHumans.length === 0) {
+      this.destroy();
+      this.onRoomEmpty?.(this.state.roomId);
+      return true;
+    }
+
+    if (this.state.hostId === playerId) {
+      this.state.hostId = remainingHumans[0].id;
+      this.setToast(`${toastMessage}，房主已移交予 ${remainingHumans[0].name}`, 'gold');
+    } else {
+      this.setToast(toastMessage, 'neutral');
+    }
+
+    this.broadcast();
+    return false;
+  }
+
+  private clearLobbyDisconnectTimer(playerId: string): void {
+    const t = this.lobbyDisconnectTimers.get(playerId);
+    if (t) {
+      clearTimeout(t);
+      this.lobbyDisconnectTimers.delete(playerId);
+    }
   }
 
   public selectEmblem(playerId: string, emblem: PawnEmblem): void {
@@ -223,6 +380,7 @@ export class GameRoom {
   public reconnectPlayer(playerId: string, socketId: string): boolean {
     const player = this.state.players.find((p) => p.id === playerId && !p.isBot);
     if (!player) return false;
+    this.clearLobbyDisconnectTimer(playerId);
     this.socketByPlayerId.set(playerId, socketId);
     player.connected = true;
     this.setToast(`${player.name} 重新連線`, 'emerald');
@@ -236,7 +394,31 @@ export class GameRoom {
     const player = this.state.players.find((p) => p.id === playerId);
     if (!player) return;
     player.connected = false;
-    this.setToast(`${player.name} 暫時斷線，將啟用自動托管`, 'neutral');
+
+    // In LOBBY: 10-second grace period for accidental refresh, then auto-remove
+    if (this.state.phase === 'LOBBY') {
+      this.setToast(`${player.name} 暫時斷線，10 秒後將自動移出大廳`, 'neutral');
+      this.broadcast();
+      this.clearLobbyDisconnectTimer(playerId);
+      const timer = setTimeout(() => {
+        this.lobbyDisconnectTimers.delete(playerId);
+        const current = this.state.players.find((p) => p.id === playerId);
+        if (this.state.phase === 'LOBBY' && current && !current.connected) {
+          this.removeLobbyPlayer(playerId, `${current.name} 斷線逾時，已自動移出大廳`);
+        }
+      }, 10000);
+      this.lobbyDisconnectTimers.set(playerId, timer);
+      return;
+    }
+
+    if (this.state.phase === 'GAME_OVER' || player.isBankrupt) {
+      this.broadcast();
+      return;
+    }
+
+    // In PLAYING: keep seat for reconnection and enable Auto-Play
+    player.isAutoPlay = true;
+    this.setToast(`${player.name} 已離線，自動啟用托管模式`, 'neutral');
     this.broadcast();
 
     if (this.state.phase === 'AUCTION') {
@@ -245,7 +427,7 @@ export class GameRoom {
     }
 
     const active = this.getActivePlayer();
-    if (active && active.id === player.id && this.state.phase !== 'LOBBY' && this.state.phase !== 'GAME_OVER') {
+    if (active && active.id === player.id) {
       this.scheduleAutoActionIfNeeded();
     }
   }
@@ -1445,6 +1627,10 @@ export class GameRoom {
   public destroy(): void {
     this.clearAllTimers();
     if (this.casinoTimer) clearTimeout(this.casinoTimer);
+    for (const t of this.lobbyDisconnectTimers.values()) {
+      clearTimeout(t);
+    }
+    this.lobbyDisconnectTimers.clear();
   }
 }
 
@@ -1471,7 +1657,10 @@ export class RoomManager {
       code,
       { id: playerId, name: host.name, emblem: host.emblem, socketId: host.socketId },
       this.onBroadcast,
-      host.turnDurationMs ?? TURN_DURATION_MS
+      host.turnDurationMs ?? TURN_DURATION_MS,
+      (emptyRoomId) => {
+        this.rooms.delete(emptyRoomId);
+      }
     );
     this.rooms.set(code, room);
     return { room, playerId };

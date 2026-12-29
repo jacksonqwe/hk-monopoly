@@ -27,6 +27,7 @@ export default function App() {
   const sound = useSound();
   const [selectedTile, setSelectedTile] = useState<BoardTileData | null>(null);
   const [activePhase2Modal, setActivePhase2Modal] = useState<Phase2ModalId | null>(null);
+  const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
   const [visibleDeltas, setVisibleDeltas] = useState<CashDeltaEvent[]>([]);
   const seenDeltaIds = useRef<Set<string>>(new Set());
   const seenAuctionId = useRef<string | null>(null);
@@ -158,7 +159,7 @@ export default function App() {
         onJoinRoom={socket.joinRoom}
         onSelectEmblem={socket.selectEmblem}
         onAddBot={socket.addBot}
-        onRemoveBot={socket.removeBot}
+        onKickPlayer={socket.kickPlayer}
         onStartGame={socket.startGame}
         onLeave={socket.leaveSession}
       />
@@ -197,13 +198,59 @@ export default function App() {
         </button>
         <button
           type="button"
-          onClick={socket.leaveSession}
-          title="退出房間"
-          className="w-8 h-8 rounded-full bg-[#0B221B]/85 border border-[#C5A059]/45 text-[#F4EFE6]/70 hover:text-[#F87171] hover:border-[#F87171]/60 flex items-center justify-center backdrop-blur-md transition-colors cursor-pointer"
+          onClick={() => {
+            if (roomState.phase === 'GAME_OVER' || myPlayer?.isBankrupt) {
+              socket.leaveSession();
+            } else {
+              setConfirmLeaveOpen(true);
+            }
+          }}
+          title="認輸並離開"
+          className="h-8 px-2.5 rounded-full bg-[#0B221B]/85 border border-[#C5A059]/45 text-[#F4EFE6]/80 hover:text-[#FECACA] hover:border-[#F87171]/65 flex items-center gap-1.5 backdrop-blur-md transition-colors cursor-pointer text-[11px] font-serif-hk"
         >
           <LogOut className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">
+            {roomState.phase === 'GAME_OVER' || myPlayer?.isBankrupt ? '離開房間' : '認輸並離開'}
+          </span>
         </button>
       </div>
+
+      {/* Explicit Forfeit & Leave Confirmation Modal */}
+      {confirmLeaveOpen && (
+        <div
+          onClick={() => setConfirmLeaveOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="ivory-paper-bg border-2 border-[#C5A059] rounded-xl p-6 max-w-xs w-full text-center text-[#1E1B18] shadow-2xl"
+          >
+            <h3 className="font-serif-hk font-black text-lg text-[#1E1B18]">確定認輸並離開？</h3>
+            <p className="text-xs text-[#1E1B18]/75 mt-2 leading-relaxed">
+              確認後你將即時出局，名下所有物業將歸還銀行，其他玩家可繼續遊戲。
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmLeaveOpen(false)}
+                className="py-2 rounded-lg border border-[#1E1B18]/25 text-xs font-medium text-[#1E1B18]/80 hover:bg-[#1E1B18]/10 transition-colors cursor-pointer"
+              >
+                繼續對戰
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmLeaveOpen(false);
+                  socket.leaveSession();
+                }}
+                className="py-2 rounded-lg bg-[#A93226] hover:bg-[#922B21] text-[#F4EFE6] border border-[#C5A059]/60 text-xs font-serif-hk font-bold transition-colors cursor-pointer"
+              >
+                認輸並離開
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 4-Corner Compact Player HUDs */}
       {roomState.players.map((player, idx) => (
