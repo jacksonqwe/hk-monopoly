@@ -1,7 +1,7 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Hammer, X } from 'lucide-react';
-import { BOARD_TILES, COLOR_GROUP_HEX, COLOR_GROUP_NAMES, formatHKD } from '@shared/boardData';
+import { BOARD_TILES, BuildEligibility, COLOR_GROUP_HEX, COLOR_GROUP_NAMES, formatHKD } from '@shared/boardData';
 import { BoardTileData, PlayerState, PropertyState } from '@shared/types';
 import { HouseSilhouette, MtrEmblem } from './SvgIcons';
 
@@ -9,7 +9,10 @@ interface TitleDeedModalProps {
   tile: BoardTileData | null;
   propertyState?: PropertyState;
   owner?: PlayerState;
-  canBuild: boolean;
+  properties?: Record<number, PropertyState>;
+  players?: PlayerState[];
+  isOwnedByMe?: boolean;
+  buildEligibility?: BuildEligibility | null;
   onBuildHouse: (tileId: number) => void;
   onClose: () => void;
 }
@@ -18,7 +21,10 @@ export const TitleDeedModal: React.FC<TitleDeedModalProps> = ({
   tile,
   propertyState,
   owner,
-  canBuild,
+  properties = {},
+  players = [],
+  isOwnedByMe = false,
+  buildEligibility = null,
   onBuildHouse,
   onClose,
 }) => {
@@ -27,8 +33,9 @@ export const TitleDeedModal: React.FC<TitleDeedModalProps> = ({
   const bandColor = tile.colorGroup ? COLOR_GROUP_HEX[tile.colorGroup] : '#1F3A68';
   const groupLabel = tile.colorGroup ? COLOR_GROUP_NAMES[tile.colorGroup] : tile.type === 'mtr' ? '港鐵鐵路' : '公用事業';
 
+  const playersById = Object.fromEntries(players.map((p) => [p.id, p]));
   const groupPeers = tile.colorGroup
-    ? BOARD_TILES.filter((t) => t.colorGroup === tile.colorGroup).map((t) => t.name)
+    ? BOARD_TILES.filter((t) => t.colorGroup === tile.colorGroup)
     : [];
 
   return (
@@ -141,12 +148,53 @@ export const TitleDeedModal: React.FC<TitleDeedModalProps> = ({
                     <span className="font-sans-ui tabular-nums font-bold">{formatHKD(tile.rents[5])}</span>
                   </div>
                   <div className="border-t border-[#C5A059]/45 pt-2 mt-2 flex justify-between text-[11px] text-[#1E1B18]/70">
-                    <span>每棟洋房造價：{formatHKD(tile.houseCost ?? 0)}</span>
-                    <span>按揭價值：{formatHKD(tile.mortgageValue ?? 0)}</span>
+                    <span>加建 {formatHKD(tile.houseCost ?? 0)}</span>
+                    <span>按揭 {formatHKD(tile.mortgageValue ?? 0)}</span>
                   </div>
                   {groupPeers.length > 0 && (
-                    <div className="text-[11px] text-[#1E1B18]/60 text-center pt-1">
-                      同區地段：{groupPeers.join(' · ')}
+                    <div className="mt-2 pt-2 border-t border-[#C5A059]/45">
+                      <div className="flex items-center justify-between text-[10.5px] font-bold text-[#1E1B18]/80 mb-1.5">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="inline-block w-2.5 h-2.5 rounded-sm border border-[#1E1B18]/20"
+                            style={{ backgroundColor: bandColor }}
+                          />
+                          同組 · ×2 租
+                        </span>
+                        <span className="font-sans-ui tabular-nums text-[#1E1B18]/60">
+                          共 {groupPeers.length} 站
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {groupPeers.map((peer) => {
+                          const pProp = properties[peer.id];
+                          const pOwner = pProp ? playersById[pProp.ownerId] : undefined;
+                          const isCurrent = peer.id === tile.id;
+                          return (
+                            <div
+                              key={peer.id}
+                              className={`flex items-center justify-between px-2 py-1 rounded border text-[10.5px] ${
+                                isCurrent
+                                  ? 'bg-[#C5A059]/22 border-[#C5A059] font-bold'
+                                  : 'bg-[#1E1B18]/[0.04] border-[#1E1B18]/10'
+                              }`}
+                            >
+                              <span className="font-serif-hk truncate">{peer.name}</span>
+                              {pOwner ? (
+                                <span className="inline-flex items-center gap-1 shrink-0 text-[9.5px] font-medium">
+                                  <span
+                                    className="w-2 h-2 rounded-full border border-black/25"
+                                    style={{ backgroundColor: pOwner.color }}
+                                  />
+                                  <span className="max-w-[44px] truncate">{pOwner.name}</span>
+                                </span>
+                              ) : (
+                                <span className="text-[9.5px] text-[#2E7D5B] shrink-0">待售</span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </>
@@ -189,29 +237,44 @@ export const TitleDeedModal: React.FC<TitleDeedModalProps> = ({
                 tile.type === 'chance' ||
                 tile.type === 'fate') && (
                 <p className="text-center text-[#1E1B18]/75 py-3 leading-relaxed">
-                  {tile.type === 'go' && '每次經過或停留在起點，即時領取 $2,000 營運薪金。'}
-                  {tile.type === 'jail' && '路過純屬探監；若被收押需擲出雙骰或繳付 $500 保釋金出獄。'}
+                  {tile.type === 'go' && '金鐘超級樞紐（開局起點）。每逢第 2 週起的星期一開市前，系統自動發放 $2,000 週薪及 3% 港股股息。'}
+                  {tile.type === 'jail' && '路過純屬探監；若被收押需擲出 6 點免費出獄，或繳付 $500 保釋金出獄。'}
                   {tile.type === 'freeParking' && '維多利亞公園免費泊車區，稍作歇息無需付費。'}
-                  {tile.type === 'goToJail' && '立即移送赤柱監獄，途中經過起點不領取薪金。'}
+                  {tile.type === 'goToJail' && '立即移送赤柱監獄。'}
                   {tile.type === 'tax' && `抵達此處須向香港庫房繳納 ${formatHKD(tile.taxAmount ?? 0)}。`}
-                  {tile.type === 'chance' && '抽取一張香江「機會」卡，即時執行機遇事件。'}
-                  {tile.type === 'fate' && '抽取一張香江「命運」卡，體驗香港地道生活百態。'}
+                  {tile.type === 'chance' && '抽取一張香港「機會」卡，即時執行機遇事件。'}
+                  {tile.type === 'fate' && '抽取一張香港「命運」卡，體驗香港地道生活百態。'}
                 </p>
               )}
             </div>
 
-            {/* Build House Action if eligible */}
-            {canBuild && tile.houseCost && (
-              <button
-                type="button"
-                onClick={() => onBuildHouse(tile.id)}
-                className="mt-3.5 w-full py-2 rounded-md bg-[#0E2A22] hover:bg-[#143A2F] text-[#E5C989] border border-[#C5A059] font-serif-hk font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <Hammer className="w-4 h-4" />
-                <span>
-                  {propertyState && propertyState.houses === 4 ? '升級五星酒店' : '興建洋房'} ({formatHKD(tile.houseCost)})
-                </span>
-              </button>
+            {/* Always-Visible Build House Action for Owned Properties (with inline reason when disabled) */}
+            {isOwnedByMe && tile.type === 'property' && tile.houseCost && buildEligibility && (
+              <div className="mt-3.5">
+                <button
+                  type="button"
+                  disabled={!buildEligibility.canBuild}
+                  onClick={() => onBuildHouse(tile.id)}
+                  className={`w-full py-2 px-3 rounded-md border font-serif-hk font-bold text-sm flex items-center justify-center gap-2 transition-colors ${
+                    buildEligibility.canBuild
+                      ? 'bg-[#0E2A22] hover:bg-[#143A2F] text-[#E5C989] border-[#C5A059] cursor-pointer shadow-md'
+                      : 'bg-[#1E1B18]/10 text-[#1E1B18]/50 border-[#1E1B18]/20 cursor-not-allowed'
+                  }`}
+                >
+                  <Hammer className="w-4 h-4 shrink-0" />
+                  <span>
+                    {buildEligibility.nextLevelLabel}（{formatHKD(buildEligibility.cost)}）
+                  </span>
+                </button>
+                {!buildEligibility.canBuild && buildEligibility.reason && (
+                  <div className="mt-1 text-center text-[11px] font-medium text-[#A93226]">
+                    暫不可加建：{buildEligibility.reason}
+                  </div>
+                )}
+                <div className="mt-1 text-center text-[10px] text-[#1E1B18]/55">
+                  踩返自己車站即可加建（每次 1 級）
+                </div>
+              </div>
             )}
           </div>
         </motion.div>

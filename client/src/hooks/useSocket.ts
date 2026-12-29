@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { PawnEmblem, RoomState, SicBoBetType } from '@shared/types';
+import { AdminActionType, PawnEmblem, RoomState } from '@shared/types';
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || window.location.origin;
 const STORAGE_KEY = 'hk_monopoly_session_v1';
+
+export interface PendingReconnectSession {
+  roomId: string;
+  playerId: string;
+  playerName?: string;
+}
 
 interface StoredSession {
   roomId: string;
@@ -26,6 +32,7 @@ function saveSession(session: StoredSession | null) {
   try {
     if (!session) {
       localStorage.removeItem(STORAGE_KEY);
+      sessionStorage.removeItem(STORAGE_KEY);
     } else {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
     }
@@ -34,13 +41,26 @@ function saveSession(session: StoredSession | null) {
   }
 }
 
+function stripRoomQueryParam() {
+  try {
+    if (window.location.search.includes('room=')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  } catch {
+    // ignore history errors
+  }
+}
+
 export function useSocket() {
   const socketRef = useRef<Socket | null>(null);
+  const activeRoomIdRef = useRef<string | null>(null);
+  const intentionalLeaveRef = useRef<boolean>(false);
+
   const [connected, setConnected] = useState(false);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [playerId, setPlayerId] = useState<string | null>(null);
+  const [pendingReconnect, setPendingReconnect] = useState<PendingReconnectSession | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [reconnecting, setReconnecting] = useState(false);
 
   useEffect(() => {
     const socket = io(SERVER_URL, {
@@ -51,23 +71,27 @@ export function useSocket() {
 
     socket.on('connect', () => {
       setConnected(true);
-      const saved = loadSession();
-      if (saved) {
-        setReconnecting(true);
-        socket.emit(
-          'reconnect_room',
-          { roomId: saved.roomId, playerId: saved.playerId },
-          (res: { ok: boolean; state?: RoomState; error?: string }) => {
-            setReconnecting(false);
-            if (res.ok && res.state) {
-              setRoomState(res.state);
-              setPlayerId(saved.playerId);
-              setError(null);
-            } else {
-              saveSession(null);
+      // Do NOT silently auto-rejoin. Only check if a saved session is still valid to show the manual banner.
+      if (!activeRoomIdRef.current && !intentionalLeaveRef.current) {
+        const saved = loadSession();
+        if (saved) {
+          socket.emit(
+            'check_session',
+            { roomId: saved.roomId, playerId: saved.playerId },
+            (res: { valid: boolean; roomId?: string; playerName?: string }) => {
+              if (res?.valid && res.roomId && !activeRoomIdRef.current && !intentionalLeaveRef.current) {
+                setPendingReconnect({
+                  roomId: res.roomId,
+                  playerId: saved.playerId,
+                  playerName: res.playerName,
+                });
+              } else if (!res?.valid) {
+                saveSession(null);
+                setPendingReconnect(null);
+              }
             }
-          }
-        );
+          );
+        }
       }
     });
 
@@ -76,13 +100,20 @@ export function useSocket() {
     });
 
     socket.on('room_state', (state: RoomState) => {
+      // Strictly ignore any stale broadcasts when in Lobby (!activeRoomId) or after intentional leave
+      if (intentionalLeaveRef.current || !activeRoomIdRef.current) return;
+      if (state.roomId !== activeRoomIdRef.current) return;
       setRoomState(state);
     });
 
     socket.on('kicked_from_room', (payload: { reason?: string }) => {
+      intentionalLeaveRef.current = true;
+      activeRoomIdRef.current = null;
       saveSession(null);
+      stripRoomQueryParam();
       setRoomState(null);
       setPlayerId(null);
+      setPendingReconnect(null);
       setError(payload?.reason || '你已被房主移出房間');
     });
 
@@ -93,12 +124,15 @@ export function useSocket() {
 
   const createRoom = useCallback((name: string, emblem: PawnEmblem) => {
     setError(null);
+    intentionalLeaveRef.current = false;
     socketRef.current?.emit(
       'create_room',
       { name, emblem },
       (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
         if (res.ok && res.roomId && res.playerId && res.state) {
+          activeRoomIdRef.current = res.roomId;
           saveSession({ roomId: res.roomId, playerId: res.playerId });
+          setPendingReconnect(null);
           setPlayerId(res.playerId);
           setRoomState(res.state);
         } else {
@@ -110,12 +144,15 @@ export function useSocket() {
 
   const joinRoom = useCallback((roomId: string, name: string, emblem?: PawnEmblem) => {
     setError(null);
+    intentionalLeaveRef.current = false;
     socketRef.current?.emit(
       'join_room',
       { roomId: roomId.trim().toUpperCase(), name, emblem },
       (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
         if (res.ok && res.roomId && res.playerId && res.state) {
+          activeRoomIdRef.current = res.roomId;
           saveSession({ roomId: res.roomId, playerId: res.playerId });
+          setPendingReconnect(null);
           setPlayerId(res.playerId);
           setRoomState(res.state);
         } else {
@@ -125,16 +162,65 @@ export function useSocket() {
     );
   }, []);
 
-  const leaveSession = useCallback(() => {
-    if (socketRef.current && roomState && playerId) {
+  const rejoinSession = useCallback(() => {
+    if (!pendingReconnect || !socketRef.current) return;
+    setError(null);
+    intentionalLeaveRef.current = false;
+    const { roomId, playerId: savedPlayerId } = pendingReconnect;
+    socketRef.current.emit(
+      'rejoin_room',
+      { roomId, playerId: savedPlayerId },
+      (res: { ok: boolean; state?: RoomState; clearSession?: boolean; error?: string }) => {
+        if (res.ok && res.state) {
+          activeRoomIdRef.current = res.state.roomId;
+          setPlayerId(savedPlayerId);
+          setRoomState(res.state);
+          setPendingReconnect(null);
+        } else {
+          if (res.clearSession) {
+            saveSession(null);
+            stripRoomQueryParam();
+          }
+          setPendingReconnect(null);
+          setError(res.error || '無法重新連接該對局');
+        }
+      }
+    );
+  }, [pendingReconnect]);
+
+  const dismissReconnect = useCallback(() => {
+    if (pendingReconnect && socketRef.current) {
       socketRef.current.emit('leave_room', {
-        roomId: roomState.roomId,
-        playerId,
+        roomId: pendingReconnect.roomId,
+        playerId: pendingReconnect.playerId,
       });
     }
     saveSession(null);
+    stripRoomQueryParam();
+    setPendingReconnect(null);
+    setError(null);
+  }, [pendingReconnect]);
+
+  const leaveSession = useCallback(() => {
+    const leavingRoomId = activeRoomIdRef.current || roomState?.roomId;
+    const leavingPlayerId = playerId;
+
+    // Immediately lock out any further room_state updates
+    intentionalLeaveRef.current = true;
+    activeRoomIdRef.current = null;
+
+    if (socketRef.current && leavingRoomId && leavingPlayerId) {
+      socketRef.current.emit('leave_room', {
+        roomId: leavingRoomId,
+        playerId: leavingPlayerId,
+      });
+    }
+
+    saveSession(null);
+    stripRoomQueryParam();
     setRoomState(null);
     setPlayerId(null);
+    setPendingReconnect(null);
     setError(null);
   }, [roomState, playerId]);
 
@@ -156,13 +242,15 @@ export function useSocket() {
 
   return {
     connected,
-    reconnecting,
     roomState,
     playerId,
+    pendingReconnect,
     error,
     clearError: () => setError(null),
     createRoom,
     joinRoom,
+    rejoinSession,
+    dismissReconnect,
     leaveSession,
     selectEmblem: (emblem: PawnEmblem) => emitAction('select_emblem', { emblem }),
     addBot: () => emitAction('add_bot'),
@@ -170,18 +258,24 @@ export function useSocket() {
     kickPlayer: (targetId: string) => emitAction('kick_player', { targetId }),
     startGame: () => emitAction('start_game'),
     rollDice: () => emitAction('roll_dice'),
+    choosePath: (nextTileId: number) => emitAction('choose_path', { nextTileId }),
     payBail: () => emitAction('pay_bail'),
     buyProperty: () => emitAction('buy_property'),
     skipProperty: () => emitAction('skip_property'),
     confirmCard: () => emitAction('confirm_card'),
     buildHouse: (tileId: number) => emitAction('build_house', { tileId }),
+    skipBuild: () => emitAction('skip_build'),
+    respondCardChoice: (useVoucher: boolean) =>
+      emitAction('respond_card_choice', { useVoucher }),
     toggleAutoPlay: () => emitAction('toggle_autoplay'),
     // Phase 2 actions
     placeBid: (amount: number) => emitAction('place_bid', { amount }),
     foldAuction: () => emitAction('fold_auction'),
     buyStock: (code: string, shares: number) => emitAction('buy_stock', { code, shares }),
     sellStock: (code: string, shares: number) => emitAction('sell_stock', { code, shares }),
-    betHorseRace: (horseId: string, stake: number) => emitAction('bet_horse_race', { horseId, stake }),
-    betSicBo: (betType: SicBoBetType, stake: number) => emitAction('bet_sic_bo', { betType, stake }),
+    marketReady: () => emitAction('market_ready'),
+    useItem: (itemId: string, tileId?: number) => emitAction('use_item', { itemId, tileId }),
+    adminCommand: (action: AdminActionType, payload?: Record<string, unknown>) =>
+      emitAction('admin_command', { action, payload }),
   };
 }

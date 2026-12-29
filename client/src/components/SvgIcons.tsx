@@ -53,15 +53,6 @@ export const HouseSilhouette: React.FC<{ className?: string; isHotel?: boolean }
     </svg>
   );
 
-export const HorseSilhouette: React.FC<{ className?: string; color?: string }> = ({
-  className = 'w-6 h-4',
-  color = 'currentColor',
-}) => (
-  <svg viewBox="0 0 40 24" fill={color} className={className} aria-hidden="true">
-    <path d="M35.5 6.5 L31 3 L27.5 4.2 L25 8.5 L15 9.2 L10.5 7.5 L6.5 9.5 L3 12 L4.5 13.5 L8.5 11.5 L11.5 14 L8.5 21 L11 21.5 L14.5 15.5 L21.5 15.2 L25 21.5 L27.5 21 L25.5 14.5 L28.5 12.2 L32 10.5 L36.5 9 L35.5 6.5 Z" />
-  </svg>
-);
-
 export const ChessPawnSvg: React.FC<{
   emblem: PawnEmblem;
   color: string;

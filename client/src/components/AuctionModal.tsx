@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Clock, Gavel, Minimize2, X, XCircle } from 'lucide-react';
-import { BOARD_TILES, COLOR_GROUP_HEX, formatHKD } from '@shared/boardData';
+import { Clock, Gavel, Minimize2, Sparkles, X, XCircle } from 'lucide-react';
+import { COLOR_GROUP_HEX, formatHKD, getTileById } from '@shared/boardData';
 import { AuctionOutcome, AuctionState, PlayerState } from '@shared/types';
 import { ChessPawnSvg } from './SvgIcons';
+import { AntiqueIconSvg } from './AntiqueRevealOverlay';
 
 interface AuctionModalProps {
   auction: AuctionState | null;
@@ -37,8 +38,11 @@ export const AuctionModal: React.FC<AuctionModalProps> = ({
   }, [auction?.expiresAt, auction?.id]);
 
   const me = players.find((p) => p.id === playerId);
-  const tile = auction ? BOARD_TILES[auction.tileId] : null;
-  const bandColor = tile?.colorGroup ? COLOR_GROUP_HEX[tile.colorGroup] : '#1F3A68';
+  const propertyTile =
+    auction?.item.kind === 'property' ? getTileById(auction.item.tileId) ?? null : null;
+  const specialItem = auction?.item.kind === 'special' ? auction.item : null;
+  const antiqueItem = auction?.item.kind === 'antique' ? auction.item : null;
+  const bandColor = propertyTile?.colorGroup ? COLOR_GROUP_HEX[propertyTile.colorGroup] : '#1F3A68';
 
   const highestBidder = auction?.highestBidderId
     ? players.find((p) => p.id === auction.highestBidderId)
@@ -79,10 +83,10 @@ export const AuctionModal: React.FC<AuctionModalProps> = ({
             <Gavel className="w-5 h-5 text-[#C5A059]" />
             <div>
               <div className="text-[10px] uppercase tracking-[0.26em] text-[#C5A059]">
-                LIVE PROPERTY AUCTION
+                {auction?.isScheduledSaturday ? 'SATURDAY' : 'LIVE AUCTION'}
               </div>
               <h2 className="font-serif-hk font-black text-lg tracking-wider leading-tight">
-                香江拍賣廳
+                {auction?.isScheduledSaturday ? '週六拍賣' : '拍賣廳'}
               </h2>
             </div>
           </div>
@@ -96,24 +100,78 @@ export const AuctionModal: React.FC<AuctionModalProps> = ({
           </button>
         </div>
 
-        {auction && tile ? (
+        {auction && (propertyTile || specialItem || antiqueItem) ? (
           <div className="p-5">
-            {/* Property Strip */}
-            <div
-              className="rounded-lg px-4 py-3 text-[#F4EFE6] flex items-center justify-between shadow-inner"
-              style={{ backgroundColor: tile.type === 'property' ? bandColor : '#1E1B18' }}
-            >
-              <div>
-                <div className="text-[10px] tracking-[0.22em] uppercase opacity-80">{tile.englishName}</div>
-                <div className="font-serif-hk font-black text-2xl tracking-wide">{tile.name}</div>
-              </div>
-              <div className="text-right">
-                <div className="text-[10px] opacity-80">原定地價</div>
-                <div className="font-sans-ui tabular-nums font-bold text-base">
-                  {formatHKD(tile.price ?? 0)}
+            {/* Lot Strip: Property Deed OR Rare Special Item OR Antique Blind-Appraisal */}
+            {propertyTile ? (
+              <div
+                className="rounded-lg px-4 py-3 text-[#F4EFE6] flex items-center justify-between shadow-inner"
+                style={{ backgroundColor: propertyTile.type === 'property' ? bandColor : '#1E1B18' }}
+              >
+                <div>
+                  <div className="text-[10px] tracking-[0.22em] uppercase opacity-80">
+                    {propertyTile.englishName}
+                  </div>
+                  <div className="font-serif-hk font-black text-2xl tracking-wide">{propertyTile.name}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[10px] opacity-80">原定地價</div>
+                  <div className="font-sans-ui tabular-nums font-bold text-base">
+                    {formatHKD(propertyTile.price ?? 0)}
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : antiqueItem ? (
+              <div className="rounded-lg p-3.5 text-[#FCEBB6] bg-gradient-to-br from-[#1B3A30] via-[#0E2A22] to-[#081A14] border border-[#D4AF37] shadow-inner">
+                <div className="flex items-center gap-3">
+                  <div className="w-16 h-16 shrink-0 rounded-xl bg-[#071611] border border-[#D4AF37]/50 flex items-center justify-center">
+                    <AntiqueIconSvg iconKey={antiqueItem.iconKey} className="w-12 h-12" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[10px] tracking-[0.2em] uppercase text-[#D4AF37] font-bold">
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span>古董專場 · {antiqueItem.eraLabel}</span>
+                    </div>
+                    <div className="font-serif-hk font-black text-xl tracking-wide mt-0.5 text-[#FFF5D6] truncate">
+                      {antiqueItem.name}
+                    </div>
+                    <div className="text-[11px] font-sans-ui tabular-nums text-[#E5C989] mt-0.5">
+                      估價 {formatHKD(antiqueItem.estimateMin)}–{formatHKD(antiqueItem.estimateMax)}
+                    </div>
+                  </div>
+                </div>
+                {antiqueItem.clues.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {antiqueItem.clues.map((clue) => (
+                      <span
+                        key={clue.id}
+                        className="text-[10px] px-2 py-0.5 rounded-full border border-[#D4AF37]/40 bg-black/30 text-[#F4EFE6]/90"
+                      >
+                        {clue.text}
+                      </span>
+                    ))}
+                    <span className="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F5D77A] font-medium">
+                      落槌揭價
+                    </span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              specialItem && (
+                <div className="rounded-lg px-4 py-3.5 text-[#FCEBB6] bg-gradient-to-br from-[#163D31] via-[#0E2A22] to-[#081A14] border border-[#D4AF37] shadow-inner">
+                  <div className="flex items-center gap-1.5 text-[10px] tracking-[0.24em] uppercase text-[#D4AF37] font-semibold">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>RARE COLLECTOR&apos;S ITEM · 稀世珍品</span>
+                  </div>
+                  <div className="font-serif-hk font-black text-2xl tracking-wide mt-0.5 text-[#FFF5D6]">
+                    {specialItem.name}
+                  </div>
+                  <p className="text-xs text-[#F4EFE6]/80 mt-1 leading-relaxed">
+                    {specialItem.description}
+                  </p>
+                </div>
+              )
+            )}
 
             {/* Countdown Bar */}
             <div className="mt-4">
@@ -188,7 +246,7 @@ export const AuctionModal: React.FC<AuctionModalProps> = ({
             {/* Quick Bid Controls */}
             <div className="mt-4 pt-3.5 border-t border-[#C5A059]/45">
               <div className="flex items-center justify-between text-xs mb-2.5">
-                <span className="text-[#1E1B18]/65">你的可用現金</span>
+                <span className="text-[#1E1B18]/65">現金</span>
                 <span className="font-sans-ui tabular-nums font-bold text-[#0E2A22]">
                   {me ? formatHKD(me.cash) : '$0'}
                 </span>
@@ -265,9 +323,15 @@ export const AuctionModal: React.FC<AuctionModalProps> = ({
               <div className="mt-3 pt-3 border-t border-[#C5A059]/40 text-xs text-[#1E1B18]/75">
                 上次成交：
                 <span className="font-serif-hk font-bold text-[#0E2A22] ml-1">
-                  {lastOutcome.winnerName
-                    ? `${lastOutcome.winnerName} 以 ${formatHKD(lastOutcome.finalPrice)} 投得 ${BOARD_TILES[lastOutcome.tileId]?.name}`
-                    : `${BOARD_TILES[lastOutcome.tileId]?.name} 流拍`}
+                  {(() => {
+                    const lotLabel =
+                      lastOutcome.item.kind === 'property'
+                        ? getTileById(lastOutcome.item.tileId)?.name ?? '物業'
+                        : lastOutcome.item.name;
+                    return lastOutcome.winnerName
+                      ? `${lastOutcome.winnerName} 以 ${formatHKD(lastOutcome.finalPrice)} 投得 ${lotLabel}`
+                      : `${lotLabel} 流拍`;
+                  })()}
                 </span>
               </div>
             )}

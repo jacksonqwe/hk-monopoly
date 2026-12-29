@@ -1,9 +1,17 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import cors from 'cors';
 import { Server } from 'socket.io';
 import { RoomManager } from './gameEngine';
-import { PawnEmblem, SicBoBetType } from '../../shared/types';
+import { AdminCommandPayload, PawnEmblem } from '../../shared/types';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLIENT_DIST_DIR = path.resolve(__dirname, '../../client/dist');
+const HAS_CLIENT_DIST = fs.existsSync(path.join(CLIENT_DIST_DIR, 'index.html'));
 
 const PORT = Number(process.env.PORT || 3001);
 const ALLOWED_ORIGIN = process.env.CLIENT_URL || '*';
@@ -12,13 +20,20 @@ const app = express();
 app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json());
 
-app.get('/', (_req, res) => {
-  res.json({ status: 'ok' });
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', game: '香港大亨', timestamp: Date.now() });
 });
 
-app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', game: '香江大亨', timestamp: Date.now() });
-});
+if (HAS_CLIENT_DIST) {
+  app.use(express.static(CLIENT_DIST_DIR));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(CLIENT_DIST_DIR, 'index.html'));
+  });
+} else {
+  app.get('/', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+}
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -93,26 +108,47 @@ io.on('connection', (socket) => {
   );
 
   socket.on(
-    'reconnect_room',
+    'check_session',
     (
       payload: { roomId: string; playerId: string },
-      callback?: (res: { ok: boolean; state?: unknown; error?: string }) => void
+      callback?: (res: { valid: boolean; roomId?: string; playerName?: string }) => void
     ) => {
       const code = (payload?.roomId || '').trim().toUpperCase();
       const room = roomManager.getRoom(code);
-      if (!room) {
-        callback?.({ ok: false, error: '房間已不存在' });
+      if (!room || !payload?.playerId || !room.hasValidSession(payload.playerId)) {
+        callback?.({ valid: false });
         return;
       }
-      const reconnected = room.reconnectPlayer(payload.playerId, socket.id);
-      if (!reconnected) {
-        callback?.({ ok: false, error: '無法恢復座位' });
-        return;
-      }
-      socket.join(room.state.roomId);
-      callback?.({ ok: true, state: room.state });
+      const player = room.state.players.find((p) => p.id === payload.playerId);
+      callback?.({
+        valid: true,
+        roomId: room.state.roomId,
+        playerName: player?.name,
+      });
     }
   );
+
+  const handleRejoin = (
+    payload: { roomId: string; playerId: string },
+    callback?: (res: { ok: boolean; state?: unknown; clearSession?: boolean; error?: string }) => void
+  ) => {
+    const code = (payload?.roomId || '').trim().toUpperCase();
+    const room = roomManager.getRoom(code);
+    if (!room || !payload?.playerId || !room.hasValidSession(payload.playerId)) {
+      callback?.({ ok: false, clearSession: true, error: '對局已結束或你已離開房間' });
+      return;
+    }
+    const reconnected = room.reconnectPlayer(payload.playerId, socket.id);
+    if (!reconnected) {
+      callback?.({ ok: false, clearSession: true, error: '無法恢復座位，紀錄已清除' });
+      return;
+    }
+    socket.join(room.state.roomId);
+    callback?.({ ok: true, state: room.state });
+  };
+
+  socket.on('rejoin_room', handleRejoin);
+  socket.on('reconnect_room', handleRejoin);
 
   socket.on('select_emblem', (payload: { roomId: string; playerId: string; emblem: PawnEmblem }) => {
     const room = roomManager.getRoom(payload.roomId);
@@ -163,7 +199,11 @@ io.on('connection', (socket) => {
       payload: { roomId: string; playerId: string },
       callback?: (res: { ok: boolean; error?: string }) => void
     ) => {
-      const room = roomManager.getRoom(payload.roomId);
+      const code = (payload?.roomId || '').trim().toUpperCase();
+      if (code) {
+        socket.leave(code);
+      }
+      const room = roomManager.getRoom(code);
       if (!room) return callback?.({ ok: true });
       socket.leave(room.state.roomId);
       const res = room.leaveRoom(payload.playerId);
@@ -186,6 +226,18 @@ io.on('connection', (socket) => {
       const room = roomManager.getRoom(payload.roomId);
       if (!room) return callback?.({ ok: false, error: '找不到房間' });
       callback?.(room.rollDice(payload.playerId));
+    }
+  );
+
+  socket.on(
+    'choose_path',
+    (
+      payload: { roomId: string; playerId: string; nextTileId: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.choosePath(payload.playerId, payload.nextTileId));
     }
   );
 
@@ -234,6 +286,30 @@ io.on('connection', (socket) => {
       const room = roomManager.getRoom(payload.roomId);
       if (!room) return callback?.({ ok: false, error: '找不到房間' });
       callback?.(room.buildHouse(payload.playerId, payload.tileId));
+    }
+  );
+
+  socket.on(
+    'skip_build',
+    (
+      payload: { roomId: string; playerId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.skipBuild(payload.playerId));
+    }
+  );
+
+  socket.on(
+    'respond_card_choice',
+    (
+      payload: { roomId: string; playerId: string; useVoucher: boolean },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.respondCardChoice(payload.playerId, Boolean(payload.useVoucher)));
     }
   );
 
@@ -292,28 +368,47 @@ io.on('connection', (socket) => {
     }
   );
 
-  // --- Phase 2: HK Jockey Club & Sic Bo ---
   socket.on(
-    'bet_horse_race',
+    'market_ready',
     (
-      payload: { roomId: string; playerId: string; horseId: string; stake: number },
-      callback?: (res: { ok: boolean; result?: unknown; error?: string }) => void
+      payload: { roomId: string; playerId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
     ) => {
       const room = roomManager.getRoom(payload.roomId);
       if (!room) return callback?.({ ok: false, error: '找不到房間' });
-      callback?.(room.betHorseRace(payload.playerId, payload.horseId, payload.stake));
+      callback?.(room.toggleMarketReady(payload.playerId));
     }
   );
 
+  // --- Phase 2: Special Items ---
   socket.on(
-    'bet_sic_bo',
+    'use_item',
     (
-      payload: { roomId: string; playerId: string; betType: SicBoBetType; stake: number },
-      callback?: (res: { ok: boolean; result?: unknown; error?: string }) => void
+      payload: { roomId: string; playerId: string; itemId: string; tileId?: number },
+      callback?: (res: { ok: boolean; message?: string; error?: string }) => void
     ) => {
       const room = roomManager.getRoom(payload.roomId);
       if (!room) return callback?.({ ok: false, error: '找不到房間' });
-      callback?.(room.betSicBo(payload.playerId, payload.betType, payload.stake));
+      callback?.(room.useItem(payload.playerId, payload.itemId, payload.tileId));
+    }
+  );
+
+  // --- Gated Admin / QA Commands (Dev Mode OR ADMIN_SECRET) ---
+  socket.on(
+    'admin_command',
+    (
+      payload: AdminCommandPayload,
+      callback?: (res: { ok: boolean; message?: string; error?: string }) => void
+    ) => {
+      const isDev = process.env.NODE_ENV !== 'production';
+      const secretEnv = process.env.ADMIN_SECRET;
+      const authorized = isDev || (Boolean(secretEnv) && payload.secret === secretEnv);
+      if (!authorized) {
+        return callback?.({ ok: false, error: '未獲授權的測試指令' });
+      }
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.executeAdminCommand(payload.action, payload.payload));
     }
   );
 
@@ -323,5 +418,5 @@ io.on('connection', (socket) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[香江大亨] Authoritative server listening on http://localhost:${PORT}`);
+  console.log(`[香港大亨] Authoritative server listening on http://localhost:${PORT}`);
 });

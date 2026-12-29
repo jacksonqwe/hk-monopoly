@@ -1,136 +1,758 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Dices, KeyRound } from 'lucide-react';
-import { BOARD_TILES, JAIL_BAIL, formatHKD } from '@shared/boardData';
-import { BoardTileData, RoomState } from '@shared/types';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { motion } from 'framer-motion';
+import {
+  ArrowRight,
+  Coffee,
+  Compass,
+  Crown,
+  Dices,
+  Droplets,
+  Focus,
+  Gavel,
+  HelpCircle,
+  KeyRound,
+  Landmark,
+  Layers,
+  Lock,
+  Map as MapIcon,
+  Maximize2,
+  Minus,
+  Percent,
+  Plus,
+  Sparkles,
+  Tag,
+  Trees,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  BOARD_TILES,
+  COLOR_GROUP_HEX,
+  COLOR_GROUP_NAMES,
+  JAIL_BAIL,
+  MTR_LINE_META,
+  START_TILE_ID,
+  formatHKD,
+  getBuildEligibility,
+  getTileById,
+} from '@shared/boardData';
+import { BoardTileData, PlayerState, PropertyColorGroup, PropertyState, RoomState } from '@shared/types';
+import {
+  HK_MAP_VIEWBOX,
+  REGION_PRESETS,
+  buildNetworkEdges,
+  getTileCoords,
+} from '../data/tileCoordinates';
 import { ActionModal } from './ActionModal';
-import { BoardSide, BoardTile } from './BoardTile';
 import { Dice3D } from './Dice3D';
+import { IsometricBuilding } from './IsometricBuilding';
 import { PawnToken } from './PawnToken';
-import { BauhiniaWatermark } from './SvgIcons';
+import { MtrEmblem } from './SvgIcons';
 
 interface BoardProps {
   roomState: RoomState;
   playerId: string | null;
+  is3DView: boolean;
+  highlightedPlayerId?: string | null;
+  onClearPlayerHighlight?: () => void;
+  selectedTileGroup?: PropertyColorGroup | null;
+  focusTileRequest?: { tileId: number; nonce: number } | null;
   onSelectTile: (tile: BoardTileData) => void;
   onRollDice: () => void;
+  onChoosePath: (nextTileId: number) => void;
   onPayBail: () => void;
   onBuyProperty: () => void;
   onSkipProperty: () => void;
   onConfirmCard: () => void;
+  onBuildHouse: (tileId: number) => void;
+  onSkipBuild: () => void;
+  onRespondCardChoice: (useVoucher: boolean) => void;
   onPawnTap: () => void;
   onDiceRattle: () => void;
 }
 
-// Track weights match `.monopoly-grid`: 1.42fr repeat(9, 1fr) 1.42fr -> total = 11.84
-const TRACK_WEIGHTS = [1.42, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.42];
-const TOTAL_WEIGHT = TRACK_WEIGHTS.reduce((a, b) => a + b, 0);
+const LABEL_CLASSES: Record<'top' | 'bottom' | 'left' | 'right', string> = {
+  top: 'bottom-full mb-1 left-1/2 -translate-x-1/2 text-center items-center',
+  bottom: 'top-full mt-1 left-1/2 -translate-x-1/2 text-center items-center',
+  left: 'right-full mr-1.5 top-1/2 -translate-y-1/2 text-right items-end',
+  right: 'left-full ml-1.5 top-1/2 -translate-y-1/2 text-left items-start',
+};
 
-function trackCenterPercent(index1Based: number): number {
-  let acc = 0;
-  for (let i = 0; i < index1Based - 1; i++) {
-    acc += TRACK_WEIGHTS[i];
-  }
-  acc += TRACK_WEIGHTS[index1Based - 1] / 2;
-  return (acc / TOTAL_WEIGHT) * 100;
+interface GroupDotStatus {
+  tileId: number;
+  ownerColor: string | null;
 }
 
-export function getTileGridPosition(tileId: number): {
-  gridColumn: number;
-  gridRow: number;
-  side: BoardSide;
-} {
-  if (tileId === 0) return { gridColumn: 11, gridRow: 11, side: 'corner' };
-  if (tileId > 0 && tileId < 10) return { gridColumn: 11 - tileId, gridRow: 11, side: 'bottom' };
-  if (tileId === 10) return { gridColumn: 1, gridRow: 11, side: 'corner' };
-  if (tileId > 10 && tileId < 20) return { gridColumn: 1, gridRow: 11 - (tileId - 10), side: 'left' };
-  if (tileId === 20) return { gridColumn: 1, gridRow: 1, side: 'corner' };
-  if (tileId > 20 && tileId < 30) return { gridColumn: 1 + (tileId - 20), gridRow: 1, side: 'top' };
-  if (tileId === 30) return { gridColumn: 11, gridRow: 1, side: 'corner' };
-  return { gridColumn: 11, gridRow: 1 + (tileId - 30), side: 'right' };
-}
+const MtrStationNode: React.FC<{
+  tile: BoardTileData;
+  xPct: number;
+  yPct: number;
+  propertyState?: PropertyState;
+  owner?: PlayerState;
+  groupDots: GroupDotStatus[];
+  viewMode: 'lines' | 'groups';
+  isHighlighted: boolean;
+  isPathOption: boolean;
+  isGroupMatch: boolean;
+  isPlayerMatch: boolean;
+  isDimmed: boolean;
+  isOverviewLOD: boolean;
+  labelMode: 'hover' | 'all';
+  isHoveredSelf: boolean;
+  isLandingRipple: boolean;
+  canUpgrade: boolean;
+  onHoverGroup: (group: PropertyColorGroup | null) => void;
+  onHoverStation: (tile: BoardTileData | null, anchorRect?: DOMRect) => void;
+  onClick: (tile: BoardTileData) => void;
+}> = ({
+  tile,
+  xPct,
+  yPct,
+  propertyState,
+  owner,
+  groupDots,
+  viewMode,
+  isHighlighted,
+  isPathOption,
+  isGroupMatch,
+  isPlayerMatch,
+  isDimmed,
+  isOverviewLOD,
+  labelMode,
+  isHoveredSelf,
+  isLandingRipple,
+  canUpgrade,
+  onHoverGroup,
+  onHoverStation,
+  onClick,
+}) => {
+  const isInterchange = Boolean(tile.isInterchange);
+  const lineColor = MTR_LINE_META[tile.line]?.color ?? '#D4AF37';
+  const groupColor = tile.colorGroup ? COLOR_GROUP_HEX[tile.colorGroup] : null;
+  const ringColor =
+    viewMode === 'groups'
+      ? groupColor ?? '#475569'
+      : isGroupMatch && groupColor
+        ? groupColor
+        : lineColor;
+  const secondLineColor =
+    tile.lines.length >= 2 ? MTR_LINE_META[tile.lines[1]]?.color ?? '#FCEBB6' : ringColor;
+  const labelSide = tile.labelSide ?? 'top';
+  const ownerInitial = owner?.name?.trim().charAt(0) || '業';
+
+  // In 'hover' mode (default): hide all permanent labels at rest; show compact contextual name pill
+  // ONLY on the hovered node, sister group stations, player-territory matches, path options, or the active player's tile.
+  const showLabel =
+    labelMode === 'all'
+      ? !isOverviewLOD ||
+        isInterchange ||
+        isHighlighted ||
+        isPathOption ||
+        isGroupMatch ||
+        isPlayerMatch ||
+        tile.type === 'go' ||
+        tile.type === 'jail'
+      : isHoveredSelf || isGroupMatch || isPlayerMatch || isPathOption || isHighlighted;
+
+  const showPrice =
+    labelMode === 'all' && (!isOverviewLOD || isGroupMatch || isPlayerMatch);
+
+  return (
+    <button
+      type="button"
+      onMouseEnter={(e) => {
+        if (tile.colorGroup) onHoverGroup(tile.colorGroup);
+        onHoverStation(tile, e.currentTarget.getBoundingClientRect());
+      }}
+      onMouseLeave={() => {
+        if (tile.colorGroup) onHoverGroup(null);
+        onHoverStation(null);
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick(tile);
+      }}
+      style={{
+        left: `${xPct}%`,
+        top: `${yPct}%`,
+        opacity: isDimmed ? 0.28 : 1,
+      }}
+      className={`group absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-150 focus:outline-none cursor-pointer select-none before:content-[''] before:absolute before:-inset-2.5 before:rounded-full ${
+        isPathOption
+          ? 'z-35 scale-[1.25]'
+          : isPlayerMatch
+            ? 'z-35 scale-[1.22]'
+            : isGroupMatch
+              ? 'z-30 scale-[1.2]'
+              : isHighlighted
+                ? 'z-25 scale-[1.16]'
+                : isInterchange
+                  ? 'z-20 hover:z-35 hover:scale-[1.15]'
+                  : 'z-15 hover:z-35 hover:scale-[1.18]'
+      }`}
+    >
+      {/* Crisp Expanding On-Map Station Ripple Ring when Pawn Lands */}
+      {isLandingRipple && (
+        <span
+          className="pointer-events-none absolute -inset-5 rounded-full animate-ping"
+          style={{
+            border: `2.5px solid ${owner?.color ?? groupColor ?? lineColor}`,
+            boxShadow: `0 0 18px ${owner?.color ?? groupColor ?? lineColor}`,
+          }}
+        />
+      )}
+
+      {/* Pulsing Aura for Active / Path / Group / Player Territory Highlight */}
+      {(isHighlighted || isPathOption || isGroupMatch || isPlayerMatch) && (
+        <span
+          className="pointer-events-none absolute -inset-2.5 rounded-full animate-ping"
+          style={{
+            backgroundColor: isPathOption
+              ? 'rgba(52,211,153,0.55)'
+              : isPlayerMatch && owner
+                ? `${owner.color}70`
+                : isGroupMatch && groupColor
+                  ? `${groupColor}75`
+                  : 'rgba(212,175,55,0.45)',
+          }}
+        />
+      )}
+
+      {/* Owner Territory Halo & Bold Glowing Plinth (Visible even at Overview LOD!) */}
+      {owner && (
+        <>
+          <span
+            className="pointer-events-none absolute -inset-[7px] rounded-full"
+            style={{
+              background: `radial-gradient(circle, ${owner.color}42 0%, ${owner.color}14 55%, transparent 75%)`,
+            }}
+          />
+          <span
+            className="pointer-events-none absolute -inset-[3.5px] rounded-full"
+            style={{
+              border: `2.2px solid ${propertyState?.mortgaged ? '#94A3B8' : owner.color}`,
+              boxShadow: propertyState?.mortgaged
+                ? 'none'
+                : `0 0 11px ${owner.color}, inset 0 0 4px ${owner.color}`,
+            }}
+          />
+        </>
+      )}
+
+      {/* Pulsing Upgradeable Badge on Eligible Owned Stations during Player's Turn */}
+      {canUpgrade && (
+        <span
+          className="pointer-events-none absolute -top-2.5 -right-2.5 z-35 px-1 py-[0.5px] rounded-full bg-gradient-to-r from-[#10B981] to-[#D4AF37] text-[#041411] border border-[#FFF8DC] shadow-[0_0_10px_rgba(52,211,153,0.9)] font-serif-hk font-black text-[7px] leading-none animate-pulse whitespace-nowrap"
+        >
+          {isOverviewLOD ? '▲' : '▲可升級'}
+        </span>
+      )}
+
+      {/* 2.5D Isometric SVG Miniature Building / Owner Flag Rising Above Owned Station */}
+      {owner && propertyState && (
+        <div
+          className="pointer-events-none absolute left-1/2 -translate-x-1/2 z-25"
+          style={{
+            bottom: isOverviewLOD ? '85%' : '92%',
+          }}
+        >
+          <IsometricBuilding
+            houses={propertyState.houses}
+            ownerColor={owner.color}
+            ownerInitial={ownerInitial}
+            mortgaged={propertyState.mortgaged}
+            compact={isOverviewLOD}
+          />
+        </div>
+      )}
+
+      {/* Iconic MTR Double-Ring Interchange Capsule OR Compact Station Circle */}
+      {isInterchange ? (
+        <div
+          className="relative flex items-center justify-center rounded-full bg-[#FAF7F0] px-1 h-[18px] min-w-[28px] gap-0.5"
+          style={{
+            border: `2px solid ${
+              isPathOption
+                ? '#34D399'
+                : viewMode === 'groups' && groupColor
+                  ? groupColor
+                  : isGroupMatch && groupColor
+                    ? groupColor
+                    : '#FCEBB6'
+            }`,
+            boxShadow:
+              isGroupMatch && groupColor
+                ? `0 0 14px ${groupColor}, 0 2px 4px rgba(0,0,0,0.8)`
+                : isHighlighted || isPathOption
+                  ? '0 0 14px rgba(212,175,55,0.95), 0 2px 4px rgba(0,0,0,0.8)'
+                  : '0 2px 0 rgba(0,0,0,0.7), 0 3px 6px rgba(0,0,0,0.6)',
+          }}
+        >
+          <span
+            className="w-2.5 h-2.5 rounded-full border-[2px] bg-[#FAF7F0]"
+            style={{ borderColor: viewMode === 'groups' && groupColor ? groupColor : lineColor }}
+          />
+          <span
+            className="w-2.5 h-2.5 rounded-full border-[2px] bg-[#FAF7F0]"
+            style={{ borderColor: viewMode === 'groups' && groupColor ? groupColor : secondLineColor }}
+          />
+        </div>
+      ) : (
+        <div
+          className="relative rounded-full flex items-center justify-center bg-[#FAF7F0]"
+          style={{
+            width: isOverviewLOD ? '12px' : '16px',
+            height: isOverviewLOD ? '12px' : '16px',
+            border: `2.5px solid ${isPathOption ? '#34D399' : ringColor}`,
+            boxShadow:
+              isGroupMatch && groupColor
+                ? `0 0 13px ${groupColor}`
+                : isHighlighted || isPathOption
+                  ? `0 0 12px ${isPathOption ? 'rgba(52,211,153,0.95)' : 'rgba(212,175,55,0.9)'}`
+                  : viewMode === 'groups' && groupColor
+                    ? `0 0 8px ${groupColor}AA`
+                    : '0 1.5px 0 rgba(0,0,0,0.65)',
+          }}
+        >
+          {!isOverviewLOD && (
+            <div style={{ color: ringColor }}>
+              {tile.type === 'go' && <Compass className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'jail' && <Lock className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'freeParking' && <Trees className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'mtr' && <MtrEmblem className="w-2.5 h-2.5" />}
+              {tile.type === 'utility' &&
+                (tile.id === 40 ? (
+                  <Zap className="w-2.5 h-2.5" strokeWidth={2.5} />
+                ) : (
+                  <Droplets className="w-2.5 h-2.5" strokeWidth={2.5} />
+                ))}
+              {tile.type === 'chance' && <HelpCircle className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'fate' && <Sparkles className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'tax' && <Landmark className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'dividend_boost' && <Percent className="w-2.5 h-2.5" strokeWidth={2.6} />}
+              {tile.type === 'mini_auction' && <Gavel className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'supply_choice' && <Coffee className="w-2.5 h-2.5" strokeWidth={2.5} />}
+              {tile.type === 'property' && (
+                <span className="block w-1.5 h-1.5 rounded-full" style={{ backgroundColor: ringColor }} />
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Crisp Station Label with Left-Side Group Color Accent Bar & Mini Group Ownership Dots */}
+      {showLabel && (
+        <div
+          className={`pointer-events-none absolute flex flex-col whitespace-nowrap rounded bg-[#041210]/92 shadow-[0_1.5px_5px_rgba(0,0,0,0.9)] ${
+            groupColor ? 'pl-1.5 pr-1 py-[1.5px]' : 'px-1 py-[1px]'
+          } ${LABEL_CLASSES[labelSide]}`}
+          style={{
+            border:
+              isGroupMatch && groupColor
+                ? `1px solid ${groupColor}`
+                : viewMode === 'groups' && groupColor
+                  ? `1px solid ${groupColor}AA`
+                  : '1px solid rgba(212,175,55,0.26)',
+            borderLeft: groupColor ? `4px solid ${groupColor}` : undefined,
+            boxShadow:
+              (isGroupMatch || viewMode === 'groups') && groupColor
+                ? `0 0 8px ${groupColor}55, 0 1.5px 4px rgba(0,0,0,0.9)`
+                : undefined,
+          }}
+        >
+          <span
+            className={`font-serif-hk font-bold leading-tight tracking-tight ${
+              isInterchange ? 'text-[10px]' : 'text-[8.5px]'
+            } ${
+              isPathOption
+                ? 'text-[#6EE7B7]'
+                : isHighlighted || isInterchange || isGroupMatch
+                  ? 'text-[#FCEBB6]'
+                  : 'text-[#FAF7F0]'
+            }`}
+          >
+            {tile.name}
+          </span>
+          {showPrice && (tile.price || tile.taxAmount || tile.type === 'go') && (
+            <div className="flex items-center gap-1 mt-[1px]">
+              <span className="font-sans-ui tabular-nums text-[7px] font-semibold text-[#E8C663] leading-none">
+                {tile.type === 'go'
+                  ? '起點樞紐'
+                  : tile.price
+                    ? formatHKD(tile.price)
+                    : formatHKD(tile.taxAmount!)}
+              </span>
+              {groupDots.length > 0 && (
+                <span className="inline-flex items-center gap-[2px]">
+                  {groupDots.map((dot) => (
+                    <span
+                      key={dot.tileId}
+                      className="inline-block w-[4.5px] h-[4.5px] rounded-full"
+                      style={
+                        dot.ownerColor
+                          ? {
+                              backgroundColor: dot.ownerColor,
+                              border: '0.6px solid rgba(255,255,255,0.75)',
+                            }
+                          : {
+                              backgroundColor: 'transparent',
+                              border: `0.8px solid ${groupColor ?? '#94A3B8'}`,
+                              opacity: 0.75,
+                            }
+                      }
+                    />
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </button>
+  );
+};
 
 const PAWN_OFFSETS: [number, number][] = [
-  [-9, -7],
-  [9, -7],
-  [-9, 8],
-  [9, 8],
+  [-9, -8],
+  [9, -8],
+  [-9, 7],
+  [9, 7],
 ];
 
 export const Board: React.FC<BoardProps> = ({
   roomState,
   playerId,
+  is3DView,
+  highlightedPlayerId = null,
+  onClearPlayerHighlight,
+  selectedTileGroup = null,
+  focusTileRequest = null,
   onSelectTile,
   onRollDice,
+  onChoosePath,
   onPayBail,
   onBuyProperty,
   onSkipProperty,
   onConfirmCard,
+  onBuildHouse,
+  onSkipBuild,
+  onRespondCardChoice,
   onPawnTap,
   onDiceRattle,
 }) => {
-  const [visualPositions, setVisualPositions] = useState<Record<string, number>>({});
+  const [visualPositions, setVisualPositions] = useState<Record<string, number>>(() =>
+    Object.fromEntries(roomState.players.map((p) => [p.id, p.position]))
+  );
   const [hoppingPlayerId, setHoppingPlayerId] = useState<string | null>(null);
   const [hopTick, setHopTick] = useState(0);
-  const lastAnimatedMoveId = useRef<string | null>(null);
+  const [landedRippleTileId, setLandedRippleTileId] = useState<number | null>(null);
+  const [submittingPath, setSubmittingPath] = useState(false);
 
-  // Sync baseline positions for players not currently hopping
+  // Map Visual Modes & Group/Territory Highlighting
+  const [viewMode, setViewMode] = useState<'lines' | 'groups'>('lines');
+  const [labelMode, setLabelMode] = useState<'hover' | 'all'>('hover');
+  const [hoveredGroup, setHoveredGroup] = useState<PropertyColorGroup | null>(null);
+  const [hoveredStation, setHoveredStation] = useState<{
+    tile: BoardTileData;
+    anchorRect: DOMRect;
+  } | null>(null);
+  const hoverCardRef = useRef<HTMLDivElement | null>(null);
+  const [hoverCardSize, setHoverCardSize] = useState<{ w: number; h: number }>({ w: 248, h: 215 });
+  const [isDraggingMap, setIsDraggingMap] = useState(false);
+  const [selectedGroup, setSelectedGroup] = useState<PropertyColorGroup | null>(null);
+  const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
+
+  // Camera System: Smooth Follow Mode (default) + Free Zoom/Pan + Quick Region Jumps
+  const [followMode, setFollowMode] = useState(true);
+  const [zoom, setZoom] = useState(1.85);
+  const [cameraCenter, setCameraCenter] = useState({ x: 1220, y: 1270 }); // starts at 金鐘
+  const [activeRegion, setActiveRegion] = useState<string>('follow');
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ active: boolean; startX: number; startY: number; origCx: number; origCy: number }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    origCx: 1400,
+    origCy: 900,
+  });
+
+  const animatingPlayerIdRef = useRef<string | null>(null);
+  const lastAnimatedMoveId = useRef<string | null>(roomState.lastMove?.id ?? null);
+  const moveTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const onPawnTapRef = useRef(onPawnTap);
+  const onDiceRattleRef = useRef(onDiceRattle);
+  onPawnTapRef.current = onPawnTap;
+  onDiceRattleRef.current = onDiceRattle;
+
+  const networkEdges = useMemo(() => buildNetworkEdges(), []);
+
+  useEffect(() => {
+    setSubmittingPath(false);
+  }, [roomState.pendingPathChoice?.fromTileId, roomState.pendingPathChoice?.remainingSteps, roomState.phase]);
+
   useEffect(() => {
     setVisualPositions((prev) => {
       const next = { ...prev };
       for (const p of roomState.players) {
-        if (p.id !== hoppingPlayerId) {
+        if (p.id !== animatingPlayerIdRef.current) {
           next[p.id] = p.position;
         }
       }
       return next;
     });
-  }, [roomState.players, hoppingPlayerId]);
+  }, [roomState.players]);
 
-  // Execute tile-by-tile hopping animation when a new server move arrives
+  const lastMoveId = roomState.lastMove?.id ?? null;
   useEffect(() => {
     const mv = roomState.lastMove;
-    if (!mv || mv.id === lastAnimatedMoveId.current) return;
-    lastAnimatedMoveId.current = mv.id;
+    if (!mv || !lastMoveId || lastMoveId === lastAnimatedMoveId.current) return;
+    lastAnimatedMoveId.current = lastMoveId;
 
-    onDiceRattle();
+    moveTimersRef.current.forEach(clearTimeout);
+    moveTimersRef.current = [];
 
-    const timers: ReturnType<typeof setTimeout>[] = [];
-    // Wait for dice tumble (~780ms), then hop step-by-step
-    const startDelay = mv.path.length > 0 ? 780 : 0;
-    const stepMs = 185;
+    if (mv.isInitialRoll) {
+      onDiceRattleRef.current();
+    }
 
-    // Reset visual position to `from` right before hopping
+    const steps = mv.path;
+    if (steps.length === 0) {
+      animatingPlayerIdRef.current = null;
+      setHoppingPlayerId(null);
+      setVisualPositions((prev) => ({ ...prev, [mv.playerId]: mv.to }));
+      return;
+    }
+
+    animatingPlayerIdRef.current = mv.playerId;
     setVisualPositions((prev) => ({ ...prev, [mv.playerId]: mv.from }));
 
-    mv.path.forEach((tileId, idx) => {
+    const startDelay = mv.isInitialRoll ? 680 : 60;
+    const stepMs = 175;
+
+    steps.forEach((tileId, idx) => {
       const t = setTimeout(() => {
         setHoppingPlayerId(mv.playerId);
         setVisualPositions((prev) => ({ ...prev, [mv.playerId]: tileId }));
         setHopTick((k) => k + 1);
-        onPawnTap();
+        onPawnTapRef.current();
       }, startDelay + idx * stepMs);
-      timers.push(t);
+      moveTimersRef.current.push(t);
     });
 
     const endTimer = setTimeout(() => {
+      animatingPlayerIdRef.current = null;
       setHoppingPlayerId(null);
       setVisualPositions((prev) => ({ ...prev, [mv.playerId]: mv.to }));
-    }, startDelay + mv.path.length * stepMs + 160);
-    timers.push(endTimer);
+      setLandedRippleTileId(mv.to);
+      const clearRipple = setTimeout(() => {
+        setLandedRippleTileId((cur) => (cur === mv.to ? null : cur));
+      }, 1600);
+      moveTimersRef.current.push(clearRipple);
+    }, startDelay + steps.length * stepMs + 130);
+    moveTimersRef.current.push(endTimer);
+  }, [lastMoveId]);
 
+  useEffect(() => {
     return () => {
-      timers.forEach(clearTimeout);
+      moveTimersRef.current.forEach(clearTimeout);
     };
-  }, [roomState.lastMove, onDiceRattle, onPawnTap]);
+  }, []);
 
   const activePlayer = roomState.players[roomState.currentTurnIndex];
   const isMyTurn = activePlayer?.id === playerId;
+
+  // Smooth Follow Camera tracks active player's visual hopping position
+  const activeVisualPos = activePlayer
+    ? visualPositions[activePlayer.id] ?? activePlayer.position
+    : START_TILE_ID;
+
+  useEffect(() => {
+    if (!followMode) return;
+    const coords = getTileCoords(activeVisualPos);
+    setCameraCenter(coords);
+  }, [followMode, activeVisualPos]);
+
+  const clampCenter = (cx: number, cy: number) => ({
+    x: Math.max(180, Math.min(HK_MAP_VIEWBOX.width - 180, cx)),
+    y: Math.max(140, Math.min(HK_MAP_VIEWBOX.height - 140, cy)),
+  });
+
+  const applyZoom = (nextZoom: number) => {
+    setHoveredStation(null);
+    const clamped = Math.max(0.55, Math.min(3.0, Math.round(nextZoom * 100) / 100));
+    setZoom(clamped);
+    if (clamped <= 1.0) {
+      setFollowMode(false);
+      setActiveRegion('overview');
+      setCameraCenter({ x: HK_MAP_VIEWBOX.width / 2, y: HK_MAP_VIEWBOX.height / 2 });
+    }
+  };
+
+  const handleWheelZoom = (e: React.WheelEvent) => {
+    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    applyZoom(zoom + delta);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    setFollowMode(false);
+    setActiveRegion('custom');
+    setIsDraggingMap(true);
+    setHoveredStation(null);
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origCx: cameraCenter.x,
+      origCy: cameraCenter.y,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current.active || !viewportRef.current) return;
+    const rect = viewportRef.current.getBoundingClientRect();
+    const scaleX = HK_MAP_VIEWBOX.width / (rect.width * zoom);
+    const scaleY = HK_MAP_VIEWBOX.height / (rect.height * zoom);
+    const nx = dragRef.current.origCx - (e.clientX - dragRef.current.startX) * scaleX;
+    const ny = dragRef.current.origCy - (e.clientY - dragRef.current.startY) * scaleY;
+    setCameraCenter(clampCenter(nx, ny));
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current.active = false;
+    setIsDraggingMap(false);
+  };
+
+  const jumpToRegion = (presetId: string) => {
+    if (presetId === 'follow') {
+      setFollowMode(true);
+      setActiveRegion('follow');
+      setZoom(1.85);
+      const targetPos = activePlayer
+        ? visualPositions[activePlayer.id] ?? activePlayer.position
+        : START_TILE_ID;
+      setCameraCenter(getTileCoords(targetPos));
+      return;
+    }
+    const preset = REGION_PRESETS.find((r) => r.id === presetId);
+    if (!preset) return;
+    setFollowMode(false);
+    setActiveRegion(preset.id);
+    setZoom(preset.zoom);
+    setCameraCenter({ x: preset.cx, y: preset.cy });
+  };
+
+  const handleChoosePathOnce = (nextTileId: number) => {
+    if (submittingPath) return;
+    setSubmittingPath(true);
+    onChoosePath(nextTileId);
+  };
+
+  useEffect(() => {
+    if (!focusTileRequest) return;
+    const coords = getTileCoords(focusTileRequest.tileId);
+    setFollowMode(false);
+    setActiveRegion('custom');
+    setZoom(2.15);
+    setCameraCenter(coords);
+  }, [focusTileRequest]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedGroup(null);
+        setGroupDrawerOpen(false);
+        setHoveredStation(null);
+        onClearPlayerHighlight?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClearPlayerHighlight]);
+
+  useLayoutEffect(() => {
+    if (!hoveredStation || !hoverCardRef.current) return;
+    const r = hoverCardRef.current.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      setHoverCardSize((prev) =>
+        Math.abs(prev.w - r.width) > 2 || Math.abs(prev.h - r.height) > 2
+          ? { w: r.width, h: r.height }
+          : prev
+      );
+    }
+  }, [hoveredStation?.tile.id]);
+
   const playersById = useMemo(
     () => Object.fromEntries(roomState.players.map((p) => [p.id, p])),
     [roomState.players]
   );
 
-  // Group players by visual tile to compute clean non-overlapping offsets
+  const groupSummaries = useMemo(() => {
+    const map = new Map<PropertyColorGroup, BoardTileData[]>();
+    for (const t of BOARD_TILES) {
+      if (!t.colorGroup) continue;
+      const list = map.get(t.colorGroup) ?? [];
+      list.push(t);
+      map.set(t.colorGroup, list);
+    }
+    return (Object.keys(COLOR_GROUP_NAMES) as PropertyColorGroup[])
+      .filter((g) => (map.get(g)?.length ?? 0) > 0)
+      .map((group) => {
+        const tiles = map.get(group)!;
+        const cx = tiles.reduce((s, t) => s + t.x, 0) / tiles.length;
+        const cy = tiles.reduce((s, t) => s + t.y, 0) / tiles.length;
+        const dots: GroupDotStatus[] = tiles.map((t) => {
+          const prop = roomState.properties[t.id];
+          const o = prop ? playersById[prop.ownerId] : undefined;
+          return { tileId: t.id, ownerColor: o?.color ?? null };
+        });
+        const firstOwnerId = roomState.properties[tiles[0].id]?.ownerId;
+        const isMonopoly =
+          Boolean(firstOwnerId) &&
+          tiles.every((t) => roomState.properties[t.id]?.ownerId === firstOwnerId);
+        const monopolyOwner = isMonopoly && firstOwnerId ? playersById[firstOwnerId] : undefined;
+        return {
+          group,
+          name: COLOR_GROUP_NAMES[group],
+          hex: COLOR_GROUP_HEX[group],
+          tiles,
+          cx,
+          cy,
+          dots,
+          isMonopoly,
+          monopolyOwner,
+        };
+      });
+  }, [roomState.properties, playersById]);
+
+  const groupDotsByGroup = useMemo(() => {
+    const rec: Partial<Record<PropertyColorGroup, GroupDotStatus[]>> = {};
+    for (const g of groupSummaries) {
+      rec[g.group] = g.dots;
+    }
+    return rec;
+  }, [groupSummaries]);
+
+  const activeGroupHighlight = hoveredGroup ?? selectedGroup ?? selectedTileGroup;
+  const highlightedPlayer = highlightedPlayerId ? playersById[highlightedPlayerId] : null;
+
+  const jumpToGroup = (group: PropertyColorGroup) => {
+    const info = groupSummaries.find((g) => g.group === group);
+    if (!info) return;
+    if (selectedGroup === group) {
+      setSelectedGroup(null);
+      return;
+    }
+    onClearPlayerHighlight?.();
+    setSelectedGroup(group);
+    setFollowMode(false);
+    setActiveRegion('custom');
+    setZoom(1.9);
+    setCameraCenter(clampCenter(info.cx, info.cy));
+  };
+
   const tileOccupants = useMemo(() => {
     const map = new Map<number, string[]>();
     roomState.players.forEach((p) => {
@@ -143,160 +765,934 @@ export const Board: React.FC<BoardProps> = ({
     return map;
   }, [roomState.players, visualPositions]);
 
+  const pathChoice =
+    roomState.phase === 'CHOOSING_PATH' && roomState.pendingPathChoice
+      ? roomState.pendingPathChoice
+      : null;
+
+  // Convert SVG cameraCenter into CSS percentage translation relative to center (50%, 50%)
+  const txPct = 50 - (cameraCenter.x / HK_MAP_VIEWBOX.width) * 100;
+  const tyPct = 50 - (cameraCenter.y / HK_MAP_VIEWBOX.height) * 100;
+  const isOverviewLOD = zoom < 1.15;
+
   return (
     <div
-      className="relative rounded-xl p-1.5 bg-gradient-to-br from-[#C5A059] via-[#9C7A3C] to-[#C5A059] shadow-[0_24px_70px_rgba(0,0,0,0.65)]"
-      style={{
-        width: 'min(82vh, 80vw, 820px)',
-        height: 'min(82vh, 80vw, 820px)',
-      }}
+      onWheel={handleWheelZoom}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerLeave={handlePointerUp}
+      className="board-3d-stage relative w-full h-full flex items-center justify-center p-1 pb-14 sm:pb-16 overflow-hidden cursor-grab active:cursor-grabbing"
     >
-      <div className="relative w-full h-full rounded-[9px] overflow-hidden ivory-paper-bg monopoly-grid border border-[#1E1B18]/20">
-        {/* 40 Outer Track Tiles */}
-        {BOARD_TILES.map((tile) => {
-          const { gridColumn, gridRow, side } = getTileGridPosition(tile.id);
-          const propState = roomState.properties[tile.id];
-          const owner = propState ? playersById[propState.ownerId] : undefined;
-          const isHighlighted =
-            roomState.pendingAction?.tileId === tile.id ||
-            (activePlayer && (visualPositions[activePlayer.id] ?? activePlayer.position) === tile.id);
-
-          return (
-            <BoardTile
-              key={tile.id}
-              tile={tile}
-              side={side}
-              gridColumn={gridColumn}
-              gridRow={gridRow}
-              propertyState={propState}
-              owner={owner}
-              isHighlighted={Boolean(isHighlighted)}
-              onClick={onSelectTile}
-            />
-          );
-        })}
-
-        {/* Center Board Sanctuary (Cols 2..10, Rows 2..10) */}
+      <div
+        className={`board-3d-shell relative rounded-2xl p-[5px] bg-gradient-to-br from-[#E8C663] via-[#A98233] to-[#5C4312] ${
+          is3DView ? 'board-3d-tilted' : 'board-2d-flat'
+        }`}
+        style={{
+          width: 'min(98.5%, 1260px, calc((100vh - 96px) * 1.555))',
+          aspectRatio: `${HK_MAP_VIEWBOX.width} / ${HK_MAP_VIEWBOX.height}`,
+        }}
+      >
+        {/* Clipped Map Tabletop Viewport */}
         <div
-          style={{ gridColumn: '2 / 11', gridRow: '2 / 11' }}
-          className="relative ivory-paper-bg flex flex-col items-center justify-between p-4 sm:p-6 overflow-hidden select-none"
+          ref={viewportRef}
+          className="relative w-full h-full rounded-[11px] overflow-hidden border border-[#D4AF37]/45"
+          style={{
+            background:
+              'radial-gradient(ellipse 80% 72% at 50% 50%, #0D2D27 0%, #071D1A 55%, #041210 100%)',
+          }}
         >
-          {/* Decorative Double Gold Hairline Inner Border */}
-          <div className="pointer-events-none absolute inset-2.5 border border-[#C5A059]/60 rounded-sm" />
-          <div className="pointer-events-none absolute inset-3.5 border border-[#C5A059]/30 rounded-sm" />
+          {/* Smooth Follow / Pan / Zoom Vector Layer */}
+          <div
+            className="relative w-full h-full"
+            style={{
+              transform: `scale(${zoom}) translate(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%)`,
+              transformOrigin: 'center center',
+              transition: dragRef.current.active
+                ? 'none'
+                : 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
+              transformStyle: 'preserve-3d',
+            }}
+          >
+            {/* SVG Layer: 2800x1800 Multi-Line Full Hong Kong MTR Network */}
+            <svg
+              viewBox={`0 0 ${HK_MAP_VIEWBOX.width} ${HK_MAP_VIEWBOX.height}`}
+              className="absolute inset-0 w-full h-full select-none pointer-events-none"
+              preserveAspectRatio="none"
+            >
+              <defs>
+                <linearGradient id="harbour-band-full" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stopColor="#051E26" stopOpacity="0.45" />
+                  <stop offset="50%" stopColor="#0E4250" stopOpacity="0.82" />
+                  <stop offset="100%" stopColor="#051E26" stopOpacity="0.45" />
+                </linearGradient>
 
-          {/* Minimalist Bauhinia Watermark */}
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <BauhiniaWatermark className="w-[74%] h-[74%]" />
-          </div>
+                <pattern id="mtr-full-grid" width="80" height="80" patternUnits="userSpaceOnUse">
+                  <path
+                    d="M 80 0 L 0 0 0 80"
+                    fill="none"
+                    stroke="rgba(212, 175, 55, 0.045)"
+                    strokeWidth="1"
+                  />
+                </pattern>
+              </defs>
 
-          {/* Top Title Crest */}
-          <div className="relative z-10 text-center pt-1">
-            <div className="text-[9px] sm:text-[10px] uppercase tracking-[0.34em] text-[#7C4D3A] font-semibold">
-              HONG KONG COLLECTOR&apos;S EDITION
-            </div>
-            <h1 className="font-serif-hk font-black text-3xl sm:text-4xl tracking-[0.22em] text-[#1E1B18] mt-1 pl-[0.22em]">
-              香江大亨
-            </h1>
-            <div className="w-24 h-[1px] bg-gradient-to-r from-transparent via-[#C5A059] to-transparent mx-auto mt-1.5" />
-          </div>
+              <rect width="2800" height="1800" fill="url(#mtr-full-grid)" />
 
-          {/* Center Interactive Stage: Action Card OR 3D Dice + Roll Controls */}
-          <div className="relative z-10 flex flex-col items-center justify-center gap-3 my-auto w-full">
-            {roomState.phase === 'ACTION_REQUIRED' && roomState.pendingAction ? (
-              <ActionModal
-                pendingAction={roomState.pendingAction}
-                isMyTurn={isMyTurn}
-                activePlayerName={activePlayer?.name ?? ''}
-                onBuy={onBuyProperty}
-                onSkip={onSkipProperty}
-                onConfirmCard={onConfirmCard}
-              />
-            ) : (
-              <>
-                <Dice3D
-                  values={roomState.lastDice}
-                  rollKey={roomState.lastMove?.id ?? 0}
-                  rolling={roomState.phase === 'MOVING'}
+              {/* Victoria Harbour Schematic Band */}
+              <g>
+                <path
+                  d="M 0 1070 L 820 1070 L 940 1045 L 1850 1045 L 2000 1095 L 2800 1095 L 2800 1205 L 2000 1205 L 1850 1165 L 940 1165 L 820 1190 L 0 1190 Z"
+                  fill="url(#harbour-band-full)"
                 />
+                <line x1="0" y1="1070" x2="820" y2="1070" stroke="#53B7E8" strokeOpacity="0.22" strokeWidth="1.5" />
+                <line x1="940" y1="1045" x2="1850" y2="1045" stroke="#53B7E8" strokeOpacity="0.22" strokeWidth="1.5" />
+                <line x1="940" y1="1165" x2="1850" y2="1165" stroke="#53B7E8" strokeOpacity="0.22" strokeWidth="1.5" />
+                <text
+                  x="1660"
+                  y="1115"
+                  textAnchor="middle"
+                  fill="#FCEBB6"
+                  fillOpacity="0.25"
+                  fontSize="24"
+                  letterSpacing="12"
+                  fontFamily="'Noto Serif TC', serif"
+                  fontWeight="700"
+                >
+                  維多利亞港
+                </text>
+              </g>
 
-                {roomState.phase === 'WAITING_ROLL' && activePlayer && (
-                  <div className="flex flex-col items-center gap-2 mt-1">
-                    {isMyTurn ? (
-                      <div className="flex items-center gap-2">
-                        {activePlayer.inJail && activePlayer.cash >= JAIL_BAIL && (
-                          <button
-                            type="button"
-                            onClick={onPayBail}
-                            className="px-3.5 py-2 rounded-lg bg-[#7C4D3A] hover:bg-[#6A4030] text-[#F4EFE6] border border-[#C5A059] text-xs font-serif-hk font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                            <span>保釋 ({formatHKD(JAIL_BAIL)})</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={onRollDice}
-                          className="px-6 py-2.5 rounded-lg bg-[#0E2A22] hover:bg-[#153D31] active:scale-[0.98] text-[#E5C989] border border-[#C5A059] font-serif-hk font-bold text-sm sm:text-base tracking-widest flex items-center gap-2 shadow-[0_8px_24px_rgba(14,42,34,0.35)] transition-all cursor-pointer"
-                        >
-                          <Dices className="w-4 h-4 text-[#C5A059]" />
-                          <span>{activePlayer.inJail ? '擲雙骰出獄' : '擲骰前進'}</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="px-4 py-1.5 rounded-full bg-[#1E1B18]/8 border border-[#C5A059]/45 text-xs text-[#1E1B18]/75 font-medium">
-                        等待 <span className="font-serif-hk font-bold text-[#1E1B18]">{activePlayer.name}</span> 擲骰...
-                      </div>
-                    )}
-                  </div>
-                )}
+              {/* Subtle Zone Watermarks */}
+              <g fill="#FCEBB6" fillOpacity="0.14" fontFamily="'Noto Serif TC', serif" fontWeight="700">
+                <text x="370" y="135" fontSize="26" letterSpacing="10">新界西</text>
+                <text x="1950" y="135" fontSize="26" letterSpacing="10">新界東</text>
+                <text x="1550" y="715" fontSize="24" letterSpacing="10">九龍核心</text>
+                <text x="290" y="1205" fontSize="24" letterSpacing="10">大嶼山</text>
+                <text x="2080" y="1520" fontSize="26" letterSpacing="10">香港島</text>
+              </g>
 
-                {roomState.phase === 'MOVING' && activePlayer && (
-                  <div className="px-4 py-1 rounded-full bg-[#C5A059]/18 border border-[#C5A059]/50 text-xs text-[#1E1B18] font-medium">
-                    {activePlayer.name} 正在移動...
-                  </div>
-                )}
-              </>
+              {/* All Heavy-Rail MTR Lines + Landmark Spurs + Pedestrian Interchanges */}
+              <g
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                fill="none"
+                style={{
+                  opacity: highlightedPlayerId || activeGroupHighlight ? 0.34 : 1,
+                  transition: 'opacity 180ms ease',
+                }}
+              >
+                {networkEdges.map((edge) => {
+                  const meta = MTR_LINE_META[edge.lineCode];
+                  const isChoiceEdge = Boolean(
+                    pathChoice &&
+                      ((pathChoice.fromTileId === edge.fromId && pathChoice.options.includes(edge.toId)) ||
+                        (pathChoice.fromTileId === edge.toId && pathChoice.options.includes(edge.fromId)))
+                  );
+                  const mutedTrack = viewMode === 'groups' && !isChoiceEdge;
+
+                  if (edge.lineCode === 'LINK') {
+                    return (
+                      <path
+                        key={edge.id}
+                        d={edge.d}
+                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#475569' : '#38BDF8'}
+                        strokeWidth={isChoiceEdge ? 10 : 6}
+                        strokeDasharray="16 12"
+                        strokeOpacity={mutedTrack ? 0.38 : 0.82}
+                      />
+                    );
+                  }
+                  if (edge.lineCode === 'WALK') {
+                    return (
+                      <path
+                        key={edge.id}
+                        d={edge.d}
+                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#64748B' : '#FCEBB6'}
+                        strokeWidth={isChoiceEdge ? 10 : 6}
+                        strokeDasharray="10 10"
+                        strokeOpacity={mutedTrack ? 0.38 : 0.85}
+                      />
+                    );
+                  }
+                  if (meta.style === 'double') {
+                    return (
+                      <g key={edge.id} opacity={mutedTrack ? 0.38 : 1}>
+                        <path d={edge.d} stroke={mutedTrack ? '#475569' : meta.color} strokeWidth={isChoiceEdge ? 16 : 12} />
+                        <path
+                          d={edge.d}
+                          stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#64748B' : meta.secondaryColor ?? '#FCEBB6'}
+                          strokeWidth="4"
+                        />
+                      </g>
+                    );
+                  }
+                  if (meta.style === 'dashed') {
+                    return (
+                      <path
+                        key={edge.id}
+                        d={edge.d}
+                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#475569' : meta.color}
+                        strokeWidth={isChoiceEdge ? 11 : 7.5}
+                        strokeDasharray="16 12"
+                        strokeOpacity={mutedTrack ? 0.38 : 0.9}
+                      />
+                    );
+                  }
+                  return (
+                    <path
+                      key={edge.id}
+                      d={edge.d}
+                      stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#334155' : meta.color}
+                      strokeWidth={isChoiceEdge ? 14 : mutedTrack ? 7.5 : 9.5}
+                      strokeOpacity={mutedTrack ? 0.45 : 0.92}
+                    />
+                  );
+                })}
+              </g>
+            </svg>
+
+            {/* All 104 Unified MTR & Landmark Station Nodes */}
+            {BOARD_TILES.map((tile) => {
+              const xPct = (tile.x / HK_MAP_VIEWBOX.width) * 100;
+              const yPct = (tile.y / HK_MAP_VIEWBOX.height) * 100;
+              const propState = roomState.properties[tile.id];
+              const owner = propState ? playersById[propState.ownerId] : undefined;
+              const isHighlighted =
+                roomState.pendingAction?.tileId === tile.id ||
+                (activePlayer && activeVisualPos === tile.id);
+              const isPathOption = Boolean(isMyTurn && pathChoice && pathChoice.options.includes(tile.id));
+              const isPlayerMatch = Boolean(highlightedPlayerId && propState?.ownerId === highlightedPlayerId);
+              const isGroupMatch = Boolean(!highlightedPlayerId && activeGroupHighlight && tile.colorGroup === activeGroupHighlight);
+              const isDimmed = Boolean(
+                (highlightedPlayerId && !isPlayerMatch && !isPathOption) ||
+                  (!highlightedPlayerId && activeGroupHighlight && !isGroupMatch && !isPathOption)
+              );
+              const groupDots = tile.colorGroup ? groupDotsByGroup[tile.colorGroup] ?? [] : [];
+              const canUpgrade =
+                Boolean(playerId && propState?.ownerId === playerId) &&
+                getBuildEligibility(roomState, playerId, tile.id).canBuild;
+
+              return (
+                <MtrStationNode
+                  key={tile.id}
+                  tile={tile}
+                  xPct={xPct}
+                  yPct={yPct}
+                  propertyState={propState}
+                  owner={owner}
+                  groupDots={groupDots}
+                  viewMode={viewMode}
+                  isHighlighted={Boolean(isHighlighted)}
+                  isPathOption={isPathOption}
+                  isGroupMatch={isGroupMatch}
+                  isPlayerMatch={isPlayerMatch}
+                  isDimmed={isDimmed}
+                  isOverviewLOD={isOverviewLOD}
+                  labelMode={labelMode}
+                  isHoveredSelf={hoveredStation?.tile.id === tile.id}
+                  isLandingRipple={landedRippleTileId === tile.id}
+                  canUpgrade={canUpgrade}
+                  onHoverGroup={setHoveredGroup}
+                  onHoverStation={(t, rect) => {
+                    if (!t || !rect || isDraggingMap) {
+                      setHoveredStation(null);
+                    } else {
+                      setHoveredStation({ tile: t, anchorRect: rect });
+                    }
+                  }}
+                  onClick={(clickedTile) => {
+                    if (isPathOption) {
+                      handleChoosePathOnce(clickedTile.id);
+                    } else {
+                      onSelectTile(clickedTile);
+                    }
+                  }}
+                />
+              );
+            })}
+
+            {/* Glowing Mario Party Directional Branch Arrows on Map */}
+            {pathChoice &&
+              isMyTurn &&
+              pathChoice.options.map((targetId) => {
+                const fromTile = getTileById(pathChoice.fromTileId);
+                const toTile = getTileById(targetId);
+                if (!fromTile || !toTile) return null;
+
+                const midX = ((fromTile.x * 0.40 + toTile.x * 0.60) / HK_MAP_VIEWBOX.width) * 100;
+                const midY = ((fromTile.y * 0.40 + toTile.y * 0.60) / HK_MAP_VIEWBOX.height) * 100;
+                const angleDeg =
+                  (Math.atan2(toTile.y - fromTile.y, toTile.x - fromTile.x) * 180) / Math.PI;
+
+                return (
+                  <motion.button
+                    key={`arrow-${targetId}`}
+                    type="button"
+                    disabled={submittingPath}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleChoosePathOnce(targetId);
+                    }}
+                    initial={{ scale: 0.7, opacity: 0 }}
+                    animate={{ scale: [1, 1.12, 1], opacity: 1 }}
+                    transition={{ scale: { repeat: Infinity, duration: 1.1 }, opacity: { duration: 0.2 } }}
+                    style={{ left: `${midX}%`, top: `${midY}%` }}
+                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 z-50 flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#10B981] to-[#D4AF37] text-[#081A14] border border-[#FFF8DC] shadow-[0_0_18px_rgba(52,211,153,0.95)] font-serif-hk font-black text-[9.5px] whitespace-nowrap cursor-pointer"
+                  >
+                    <span>{toTile.name}</span>
+                    <ArrowRight
+                      className="w-3 h-3 stroke-[3]"
+                      style={{ transform: `rotate(${angleDeg}deg)` }}
+                    />
+                  </motion.button>
+                );
+              })}
+
+            {/* Standing 3D Hopping Pawn Tokens */}
+            {roomState.players.map((player) => {
+              if (player.isBankrupt) return null;
+              const pos = visualPositions[player.id] ?? player.position;
+              const coord = getTileCoords(pos);
+              const xPercent = (coord.x / HK_MAP_VIEWBOX.width) * 100;
+              const yPercent = (coord.y / HK_MAP_VIEWBOX.height) * 100;
+
+              const occupants = tileOccupants.get(pos) ?? [player.id];
+              const idxInTile = occupants.indexOf(player.id);
+              const tileProp = roomState.properties[pos];
+              const hasTallBuilding = Boolean(tileProp && tileProp.houses > 0);
+              const [offsetX, offsetY] =
+                occupants.length === 1
+                  ? hasTallBuilding
+                    ? [11, -11]
+                    : [0, -8]
+                  : PAWN_OFFSETS[idxInTile % PAWN_OFFSETS.length];
+
+              return (
+                <PawnToken
+                  key={player.id}
+                  player={player}
+                  xPercent={xPercent}
+                  yPercent={yPercent}
+                  hopTick={hoppingPlayerId === player.id ? hopTick : 0}
+                  isHopping={hoppingPlayerId === player.id}
+                  isActive={activePlayer?.id === player.id}
+                  is3DView={is3DView}
+                  offsetX={offsetX}
+                  offsetY={offsetY}
+                />
+              );
+            })}
+          </div>
+
+          {/* Quick Region Jump Bar (Top-Left — Unscaled) */}
+          <div className="pointer-events-auto absolute top-2.5 left-2.5 z-30 flex items-center gap-1 rounded-xl bg-[#041411]/90 border border-[#D4AF37]/45 backdrop-blur-md p-1 shadow-lg flex-wrap max-w-[78%]">
+            {REGION_PRESETS.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => jumpToRegion(r.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-serif-hk font-bold transition-colors cursor-pointer ${
+                  activeRegion === r.id
+                    ? 'bg-[#D4AF37] text-[#14100A]'
+                    : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6] hover:bg-[#D4AF37]/15'
+                }`}
+              >
+                {r.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => jumpToRegion('follow')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                followMode
+                  ? 'bg-[#2E7D5B] text-[#F4EFE6]'
+                  : 'text-[#6EE7B7] hover:bg-[#2E7D5B]/25'
+              }`}
+            >
+              <Focus className="w-3 h-3" />
+              <span>跟隨我</span>
+            </button>
+          </div>
+
+          {/* Active Filter Banner (Player Territory OR Selected Color Group) */}
+          {(highlightedPlayer || selectedGroup) && (
+            <div className="pointer-events-auto absolute top-14 left-1/2 -translate-x-1/2 z-35 flex items-center gap-2 rounded-full bg-[#041411]/95 border border-[#D4AF37]/70 px-3 py-1 shadow-[0_6px_24px_rgba(0,0,0,0.75)] backdrop-blur-md">
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{
+                  backgroundColor: highlightedPlayer
+                    ? highlightedPlayer.color
+                    : COLOR_GROUP_HEX[selectedGroup!],
+                }}
+              />
+              <span className="font-serif-hk font-bold text-[11px] text-[#FCEBB6] whitespace-nowrap">
+                {highlightedPlayer
+                  ? `領地高亮：${highlightedPlayer.name}`
+                  : `地段組別：${COLOR_GROUP_NAMES[selectedGroup!]}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedGroup(null);
+                  onClearPlayerHighlight?.();
+                }}
+                className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[10px] text-[#FAF7F0] flex items-center gap-0.5 cursor-pointer"
+              >
+                <X className="w-2.5 h-2.5" />
+                <span>重設</span>
+              </button>
+            </div>
+          )}
+
+          {/* Subtle Compact Legend Pill (Bottom-Left Inside Map — Unscaled) */}
+          <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-30 rounded-xl bg-[#041411]/88 border border-[#D4AF37]/35 backdrop-blur-md px-2.5 py-1.5 shadow-lg flex flex-col gap-1 max-w-[54%]">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/90 whitespace-nowrap">
+                <span className="w-3.5 h-0 border-t-2 border-dashed border-[#38BDF8]" />
+                <span>跨區接駁／隧道／渡輪</span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/85 whitespace-nowrap">
+                <span className="w-3.5 h-0 border-t-2 border-dashed border-[#FCEBB6]" />
+                <span>行人轉乘</span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/85 whitespace-nowrap">
+                <span className="w-3.5 h-[4px] rounded-full bg-[#C0392B] flex items-center">
+                  <span className="w-full h-[1.5px] bg-[#FCEBB6]" />
+                </span>
+                <span>山頂纜車</span>
+              </span>
+            </div>
+            <div className="text-[9px] font-serif-hk text-[#FCEBB6]/75 border-t border-[#D4AF37]/15 pt-0.5">
+              旗仔＝已購地 → 樓高＝等級 → 金頂＝最高級 · 標籤左邊色條＝地段組別 · 點選玩家卡可高亮領地
+            </div>
+          </div>
+
+          {/* Right Map Controls: View Mode Toggle + Group Drawer + Zoom (Top-Right — Unscaled) */}
+          <div className="pointer-events-auto absolute top-2.5 right-2.5 z-35 flex flex-col items-end gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+              {/* Route View vs Property Group View Toggle */}
+              <div className="flex items-center rounded-xl bg-[#041411]/92 border border-[#D4AF37]/45 backdrop-blur-md p-0.5 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('lines')}
+                  className={`px-2 py-1 rounded-lg text-[10.5px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                    viewMode === 'lines'
+                      ? 'bg-[#D4AF37] text-[#14100A]'
+                      : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6]'
+                  }`}
+                >
+                  <MapIcon className="w-3 h-3" />
+                  <span>路線視圖</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('groups')}
+                  className={`px-2 py-1 rounded-lg text-[10.5px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                    viewMode === 'groups'
+                      ? 'bg-[#D4AF37] text-[#14100A]'
+                      : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6]'
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>地段視圖</span>
+                </button>
+              </div>
+
+              {/* Hover-Only vs Show-All Station Labels Toggle */}
+              <button
+                type="button"
+                onClick={() => setLabelMode((m) => (m === 'hover' ? 'all' : 'hover'))}
+                title="切換站名顯示方式（預設懸停顯示，保持地圖整潔）"
+                className={`px-2.5 py-1.5 rounded-xl border text-[10.5px] font-serif-hk font-bold flex items-center gap-1 shadow-lg backdrop-blur-md transition-colors cursor-pointer ${
+                  labelMode === 'all'
+                    ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
+                    : 'bg-[#041411]/92 text-[#FCEBB6] border-[#D4AF37]/45 hover:bg-[#0D2B22]'
+                }`}
+              >
+                <Tag className="w-3 h-3" />
+                <span>{labelMode === 'hover' ? '站名：懸停' : '站名：全顯'}</span>
+              </button>
+
+              {/* Collapsible Group Legend Drawer Button */}
+              <button
+                type="button"
+                onClick={() => setGroupDrawerOpen((o) => !o)}
+                className={`px-2.5 py-1.5 rounded-xl border text-[10.5px] font-serif-hk font-bold flex items-center gap-1 shadow-lg backdrop-blur-md transition-colors cursor-pointer ${
+                  groupDrawerOpen || selectedGroup
+                    ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
+                    : 'bg-[#041411]/92 text-[#FCEBB6] border-[#D4AF37]/45 hover:bg-[#0D2B22]'
+                }`}
+              >
+                <Crown className="w-3 h-3" />
+                <span>地段組別</span>
+              </button>
+
+              {/* Zoom Controls */}
+              <div className="flex items-center gap-0.5 rounded-xl bg-[#041411]/92 border border-[#D4AF37]/40 backdrop-blur-md p-1 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => applyZoom(zoom + 0.3)}
+                  disabled={zoom >= 3.0}
+                  title="放大地圖"
+                  className="w-6 h-6 rounded-lg flex items-center justify-center text-[#FCEBB6] hover:bg-[#D4AF37]/20 disabled:opacity-35 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-sans-ui tabular-nums text-[10px] text-[#FCEBB6]/80 px-1">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyZoom(zoom - 0.3)}
+                  disabled={zoom <= 0.55}
+                  title="縮小地圖"
+                  className="w-6 h-6 rounded-lg flex items-center justify-center text-[#FCEBB6] hover:bg-[#D4AF37]/20 disabled:opacity-35 cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToRegion('overview')}
+                  title="全景地圖"
+                  className="w-6 h-6 rounded-lg flex items-center justify-center text-[#FCEBB6] hover:bg-[#D4AF37]/20 cursor-pointer"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+
+            {/* Collapsible Property Color Groups Popover Drawer */}
+            {groupDrawerOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-[270px] max-h-[58vh] flex flex-col rounded-2xl bg-[#051813]/96 border border-[#D4AF37]/55 shadow-[0_18px_50px_rgba(0,0,0,0.85)] backdrop-blur-xl overflow-hidden"
+              >
+                <div className="px-3 py-2 border-b border-[#D4AF37]/25 flex items-center justify-between">
+                  <span className="font-serif-hk font-bold text-xs text-[#FCEBB6]">
+                    全港地段組別（共 {groupSummaries.length} 組）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setGroupDrawerOpen(false)}
+                    className="w-5 h-5 rounded-full flex items-center justify-center text-[#F4EFE6]/65 hover:text-[#FCEBB6] hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+                  {groupSummaries.map((g) => {
+                    const isSelected = selectedGroup === g.group;
+                    return (
+                      <button
+                        key={g.group}
+                        type="button"
+                        onMouseEnter={() => setHoveredGroup(g.group)}
+                        onMouseLeave={() => setHoveredGroup(null)}
+                        onClick={() => jumpToGroup(g.group)}
+                        className={`w-full text-left px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-[#D4AF37]/20 border-[#D4AF37]'
+                            : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.07] hover:border-[#D4AF37]/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/25"
+                              style={{ backgroundColor: g.hex }}
+                            />
+                            <span className="font-serif-hk font-bold text-[11px] text-[#FAF7F0] truncate">
+                              {g.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {g.isMonopoly && g.monopolyOwner && (
+                              <span
+                                className="text-[9px] px-1 py-0.2 rounded font-bold text-white"
+                                style={{ backgroundColor: g.monopolyOwner.color }}
+                              >
+                                集齊
+                              </span>
+                            )}
+                            <span className="inline-flex items-center gap-[2.5px]">
+                              {g.dots.map((d) => (
+                                <span
+                                  key={d.tileId}
+                                  className="w-2 h-2 rounded-full"
+                                  style={
+                                    d.ownerColor
+                                      ? { backgroundColor: d.ownerColor, border: '0.7px solid #FFF' }
+                                      : { border: `1px solid ${g.hex}`, opacity: 0.7 }
+                                  }
+                                />
+                              ))}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="text-[9.5px] text-[#F4EFE6]/60 mt-0.5 truncate">
+                          {g.tiles.map((t) => t.name).join(' · ')}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
-
-          {/* Subtle Bottom Room Meta */}
-          <div className="relative z-10 flex items-center gap-3 text-[10px] text-[#1E1B18]/55 tracking-widest uppercase tabular-nums">
-            <span>房號 {roomState.roomId}</span>
-            <span>·</span>
-            <span>第 {roomState.turnNumber} 回合</span>
-            <span>·</span>
-            <span>點擊地格查閱地契</span>
-          </div>
         </div>
-
-        {/* Hopping Pawn Tokens Layer */}
-        {roomState.players.map((player) => {
-          if (player.isBankrupt) return null;
-          const pos = visualPositions[player.id] ?? player.position;
-          const { gridColumn, gridRow } = getTileGridPosition(pos);
-          const xPercent = trackCenterPercent(gridColumn);
-          const yPercent = trackCenterPercent(gridRow);
-
-          const occupants = tileOccupants.get(pos) ?? [player.id];
-          const idxInTile = occupants.indexOf(player.id);
-          const [offsetX, offsetY] =
-            occupants.length === 1 ? [0, 0] : PAWN_OFFSETS[idxInTile % PAWN_OFFSETS.length];
-
-          return (
-            <PawnToken
-              key={`${player.id}-${hoppingPlayerId === player.id ? hopTick : 'idle'}`}
-              player={player}
-              xPercent={xPercent}
-              yPercent={yPercent}
-              isHopping={hoppingPlayerId === player.id}
-              isActive={activePlayer?.id === player.id}
-              offsetX={offsetX}
-              offsetY={offsetY}
-            />
-          );
-        })}
       </div>
+
+      {/* Bottom-Center Pinned Dock (Outside Pan/Zoom/3D Transform — Always Crisp & Clickable) */}
+      <div className="pointer-events-auto absolute bottom-2 left-1/2 -translate-x-1/2 z-50 max-w-[96%]">
+        {roomState.phase === 'CHOOSING_PATH' && pathChoice && activePlayer ? (
+          isMyTurn ? (
+            <div className="glass-emerald rounded-2xl px-4 py-2.5 border-2 border-[#34D399]/80 shadow-[0_18px_50px_rgba(0,0,0,0.85),0_0_24px_rgba(52,211,153,0.28)] flex flex-wrap items-center justify-center gap-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] uppercase tracking-[0.2em] text-[#6EE7B7] font-semibold">
+                  選擇轉車路線
+                </span>
+                <span className="font-serif-hk font-bold text-xs text-[#FCEBB6]">
+                  {getTileById(pathChoice.fromTileId)?.name}
+                </span>
+                <span className="font-sans-ui tabular-nums text-[10px] px-2 py-0.5 rounded-full bg-[#34D399]/20 border border-[#34D399]/60 text-[#A7F3D0] font-bold">
+                  剩餘 {pathChoice.remainingSteps} 步
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {(pathChoice.pathOptions ?? []).map((opt) => (
+                  <button
+                    key={opt.tileId}
+                    type="button"
+                    disabled={submittingPath}
+                    onClick={() => handleChoosePathOnce(opt.tileId)}
+                    className="px-3 py-1.5 rounded-xl bg-[#0A221B] hover:bg-[#143D31] active:scale-[0.98] disabled:opacity-45 border border-[#D4AF37]/80 hover:border-[#34D399] text-[#FCEBB6] flex items-center gap-1.5 shadow-md transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/70"
+                      style={{ backgroundColor: opt.lineColor }}
+                    />
+                    <span className="font-serif-hk font-black text-xs">往 {opt.name}</span>
+                    <span className="text-[10px] text-[#F4EFE6]/65 font-serif-hk">
+                      （{opt.lineLabel}）
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="glass-emerald rounded-2xl px-5 py-2.5 shadow-[0_18px_48px_rgba(0,0,0,0.8)] flex items-center gap-3">
+              <span className="w-2 h-2 rounded-full bg-[#34D399] animate-pulse" />
+              <span className="text-xs text-[#FCEBB6] font-serif-hk font-bold">
+                {activePlayer.name} 正在「{getTileById(pathChoice.fromTileId)?.name}」選擇轉車路線（剩餘 {pathChoice.remainingSteps} 步）...
+              </span>
+            </div>
+          )
+        ) : roomState.phase === 'ACTION_REQUIRED' && roomState.pendingAction ? (
+          <ActionModal
+            pendingAction={roomState.pendingAction}
+            isMyTurn={isMyTurn}
+            activePlayerName={activePlayer?.name ?? ''}
+            properties={roomState.properties}
+            onBuy={onBuyProperty}
+            onSkip={onSkipProperty}
+            onConfirmCard={onConfirmCard}
+            onBuildHouse={onBuildHouse}
+            onSkipBuild={onSkipBuild}
+            onRespondCardChoice={onRespondCardChoice}
+          />
+        ) : (
+          <div className="glass-emerald rounded-2xl px-4 py-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.8)] flex items-center gap-3.5">
+            <Dice3D
+              value={roomState.lastDice}
+              rollKey={roomState.lastMove?.id ?? 0}
+              rolling={roomState.phase === 'MOVING'}
+            />
+
+            <div className="h-9 w-[1px] bg-[#D4AF37]/25" />
+
+            <div className="min-w-[148px] flex flex-col items-center justify-center">
+              {roomState.phase === 'WAITING_ROLL' && activePlayer && (
+                isMyTurn ? (
+                  <div className="flex items-center gap-2">
+                    {activePlayer.inJail && activePlayer.cash >= JAIL_BAIL && (
+                      <button
+                        type="button"
+                        onClick={onPayBail}
+                        className="px-3 py-2 rounded-xl bg-[#7C4D3A] hover:bg-[#6A4030] text-[#F4EFE6] border border-[#D4AF37] text-xs font-serif-hk font-bold flex items-center gap-1 shadow-md transition-all cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>保釋</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onRollDice}
+                      title={activePlayer.inJail ? '擲出 6 點可免費出獄，或繳付 $500 保釋金' : '擲骰前進（1–6 步）'}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#E8C663] via-[#D4AF37] to-[#B38928] hover:brightness-110 active:scale-[0.98] text-[#14100A] font-serif-hk font-black text-sm tracking-widest flex items-center gap-2 shadow-[0_8px_24px_rgba(212,175,55,0.35)] transition-all cursor-pointer"
+                    >
+                      <Dices className="w-4 h-4" />
+                      <span>{activePlayer.inJail ? '擲 6 點出獄' : '擲骰'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="px-3.5 py-1.5 rounded-full bg-[#061511]/85 border border-[#D4AF37]/35 text-xs text-[#F4EFE6]/80 font-medium whitespace-nowrap">
+                    等待 <span className="font-serif-hk font-bold text-[#FCEBB6]">{activePlayer.name}</span> 擲骰...
+                  </div>
+                )
+              )}
+
+              {roomState.phase === 'MARKET_SESSION' && (
+                <div className="px-3.5 py-1.5 rounded-full bg-[#34D399]/20 border border-[#34D399]/55 text-xs text-[#A7F3D0] font-serif-hk font-bold whitespace-nowrap">
+                  星期一港股集體開市中
+                </div>
+              )}
+
+              {roomState.phase === 'MOVING' && activePlayer && (
+                <div className="px-3.5 py-1 rounded-full bg-[#D4AF37]/20 border border-[#D4AF37]/55 text-xs text-[#FCEBB6] font-medium whitespace-nowrap">
+                  {activePlayer.name} 正在前進...
+                </div>
+              )}
+
+              {roomState.phase === 'AUCTION' && (
+                <div className="px-3.5 py-1 rounded-full bg-[#D4AF37]/20 border border-[#D4AF37] text-xs text-[#FCEBB6] font-serif-hk font-bold whitespace-nowrap">
+                  拍賣廳競投進行中
+                </div>
+              )}
+
+              {roomState.phase === 'END_TURN' && (
+                <div className="px-3.5 py-1 rounded-full bg-[#061511]/80 border border-[#D4AF37]/30 text-xs text-[#F4EFE6]/70 whitespace-nowrap">
+                  切換下一回合...
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Crisp Node-Anchored Portal Hover Card (Rendered on document.body — Immune to 3D perspective/transform!) */}
+      {hoveredStation &&
+        !isDraggingMap &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const t = hoveredStation.tile;
+            const rect = hoveredStation.anchorRect;
+            const prop = roomState.properties[t.id];
+            const owner = prop ? playersById[prop.ownerId] : undefined;
+            const groupColor = t.colorGroup ? COLOR_GROUP_HEX[t.colorGroup] : null;
+            const groupName = t.colorGroup ? COLOR_GROUP_NAMES[t.colorGroup] : null;
+            const gSummary = t.colorGroup
+              ? groupSummaries.find((g) => g.group === t.colorGroup)
+              : undefined;
+            const ownedCount = gSummary
+              ? gSummary.dots.filter((d) => d.ownerColor !== null).length
+              : 0;
+            const totalInGroup = gSummary?.dots.length ?? 0;
+            const currentRent =
+              t.type === 'property' && t.rents
+                ? prop
+                  ? prop.houses === 0 && gSummary?.isMonopoly
+                    ? t.rents[0] * 2
+                    : t.rents[Math.min(5, prop.houses)]
+                  : t.rents[0]
+                : null;
+            const canUpgradeHovered =
+              Boolean(playerId && prop?.ownerId === playerId) &&
+              getBuildEligibility(roomState, playerId, t.id).canBuild;
+
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const pad = 12;
+            const gap = 16;
+            const cardW = hoverCardSize.w || 248;
+            const cardH = hoverCardSize.h || 215;
+
+            const preferRight = rect.right + gap;
+            const rawLeft =
+              preferRight + cardW > vw - pad
+                ? rect.left - gap - cardW
+                : preferRight;
+            const left = Math.max(pad, Math.min(vw - cardW - pad, rawLeft));
+
+            const anchorCenterY = rect.top + rect.height / 2;
+            const rawTop = anchorCenterY - cardH / 2;
+            const top = Math.max(pad, Math.min(vh - cardH - pad, rawTop));
+
+            const specialLabel =
+              t.type === 'go'
+                ? '起點 · 週一派薪息'
+                : t.type === 'jail'
+                  ? '赤柱監獄（探監／收押擲 6 點免費出獄）'
+                  : t.type === 'freeParking'
+                    ? '維多利亞公園（免費泊車休息）'
+                    : t.type === 'chance'
+                      ? '機會事件格（抽取香港機會卡）'
+                      : t.type === 'fate'
+                        ? '命運事件格（抽取香港命運卡）'
+                        : t.type === 'tax'
+                          ? `庫房稅項（繳納 ${formatHKD(t.taxAmount ?? 1000)}）`
+                          : t.type === 'dividend_boost'
+                            ? '股息快閃站（派發持股 2% 特別股息，最低 $200、最高 $1,200）'
+                            : t.type === 'mini_auction'
+                              ? '迷你拍賣站（隨機拍賣 1 幅無主地產；售罄改發 $400）'
+                              : t.type === 'supply_choice'
+                                ? '休憩補給站（選擇領取 $400 現金或抽 1 張機會卡）'
+                                : t.type === 'utility'
+                                  ? '公用事業（租金依骰子點數計算）'
+                                  : null;
+
+            return (
+              <div
+                ref={hoverCardRef}
+                style={{ left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, width: '248px' }}
+                className="pointer-events-none fixed z-[9999] rounded-xl bg-[#051813]/96 border border-[#D4AF37]/75 shadow-[0_18px_50px_rgba(0,0,0,0.85)] backdrop-blur-xl overflow-hidden text-[#F4EFE6]"
+              >
+                {/* Top Group Color Accent Bar */}
+                {groupColor && (
+                  <div className="h-1.5 w-full" style={{ backgroundColor: groupColor }} />
+                )}
+
+                <div className="p-3 space-y-2">
+                  {/* Station Name + MTR Line Badges */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-serif-hk font-black text-base text-[#FCEBB6] leading-tight truncate">
+                        {t.name}
+                        {t.isInterchange && (
+                          <span className="ml-1.5 text-[9.5px] font-normal px-1.5 py-0.5 rounded bg-[#D4AF37]/20 text-[#E8C663] align-middle">
+                            轉車站
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#F4EFE6]/55 truncate">{t.englishName}</div>
+                    </div>
+                  </div>
+
+                  {/* MTR Line Color Pills */}
+                  <div className="flex flex-wrap gap-1">
+                    {t.lines.map((code) => {
+                      const meta = MTR_LINE_META[code];
+                      if (!meta) return null;
+                      return (
+                        <span
+                          key={code}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-serif-hk font-bold bg-white/[0.06] border border-white/10 text-[#FAF7F0]"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: meta.color }}
+                          />
+                          <span>{meta.label}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {/* Property Group Strip */}
+                  {groupColor && groupName && (
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                      <span className="inline-flex items-center gap-1.5 text-[10.5px] font-serif-hk font-bold text-[#FAF7F0] truncate">
+                        <span
+                          className="w-2.5 h-2.5 rounded-sm shrink-0"
+                          style={{ backgroundColor: groupColor }}
+                        />
+                        <span className="truncate">{groupName}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-sans-ui tabular-nums text-[10px] text-[#F4EFE6]/70 shrink-0">
+                        {gSummary?.dots.map((d) => (
+                          <span
+                            key={d.tileId}
+                            className="w-2 h-2 rounded-full"
+                            style={
+                              d.ownerColor
+                                ? { backgroundColor: d.ownerColor, border: '0.6px solid #FFF' }
+                                : { border: `1px solid ${groupColor}`, opacity: 0.75 }
+                            }
+                          />
+                        ))}
+                        <span className="ml-0.5">
+                          {ownedCount}/{totalInGroup}
+                        </span>
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Price / Rent / Upgrade OR Special Effect */}
+                  {t.type === 'property' ? (
+                    <div className="grid grid-cols-3 gap-1.5 text-center font-sans-ui tabular-nums bg-[#04120F] rounded-lg py-1.5 px-1.5 border border-[#D4AF37]/20">
+                      <div>
+                        <div className="text-[9px] text-[#F4EFE6]/50">地價</div>
+                        <div className="text-[11px] font-bold text-[#FCEBB6]">
+                          {formatHKD(t.price ?? 0)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] text-[#F4EFE6]/50">現時租金</div>
+                        <div className="text-[11px] font-bold text-[#E8C663]">
+                          {formatHKD(currentRent ?? 0)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] text-[#F4EFE6]/50">加建費</div>
+                        <div className="text-[11px] font-bold text-[#FAF7F0]">
+                          {formatHKD(t.houseCost ?? 0)}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    specialLabel && (
+                      <div className="text-[11px] text-[#FCEBB6]/90 bg-[#04120F] rounded-lg px-2.5 py-1.5 border border-[#D4AF37]/20 leading-snug">
+                        {specialLabel}
+                      </div>
+                    )
+                  )}
+
+                  {/* Owner + Level Status Row */}
+                  {(t.type === 'property' || t.type === 'utility') && (
+                    <div className="flex items-center justify-between text-[11px] pt-0.5">
+                      <span className="text-[#F4EFE6]/60">業權</span>
+                      {owner && prop ? (
+                        <span className="inline-flex items-center gap-1.5 font-serif-hk font-bold text-[#FAF7F0]">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full border border-white/60"
+                            style={{ backgroundColor: owner.color }}
+                          />
+                          <span>{owner.name}</span>
+                          <span className="font-sans-ui text-[10px] px-1.5 py-0.5 rounded bg-[#D4AF37]/20 text-[#FCEBB6]">
+                            {prop.mortgaged
+                              ? '已按揭'
+                              : prop.houses >= 5
+                                ? '五星酒店'
+                                : prop.houses > 0
+                                  ? `Lv.${prop.houses}`
+                                  : '空地'}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-[#34D399] font-serif-hk font-bold">官地待售</span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Footer Hint */}
+                  <div className="pt-1.5 border-t border-[#D4AF37]/20 flex items-center justify-between text-[9.5px] text-[#F4EFE6]/55">
+                    <span>
+                      {t.type === 'property' ? '查看地契' : '特殊格'}
+                    </span>
+                    {canUpgradeHovered && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#10B981]/25 border border-[#34D399]/60 text-[#6EE7B7] font-bold">
+                        ▲ 目前可加建
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
     </div>
   );
 };

@@ -8,8 +8,9 @@
     width: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #0E2A22;
+    background-color: #061511;
     color: #F4EFE6;
   }
 }
@@ -26,27 +27,76 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Deep Emerald Felt Table with radial vignette & fine noise */
-.emerald-felt-bg {
-  background-color: #0E2A22;
+/* Metallic Brushed Gold Text */
+.text-gold-metallic {
+  background: linear-gradient(135deg, #FCEBB6 0%, #D4AF37 38%, #A67C23 68%, #F4DF9B 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Luxury Black-Gold Emerald Velvet Salon Background with Subtle Gold Grid & Chandelier Spotlight */
+.salon-velvet-bg {
+  background-color: #061511;
   background-image:
-    radial-gradient(ellipse at 50% 48%, rgba(26, 72, 58, 0.55) 0%, rgba(14, 42, 34, 0.85) 58%, rgba(6, 20, 16, 0.98) 100%),
-    url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.06'/%3E%3C/svg%3E");
+    radial-gradient(ellipse 68% 58% at 50% 44%, rgba(212, 175, 55, 0.13) 0%, rgba(16, 52, 41, 0.55) 38%, rgba(5, 16, 13, 0.96) 100%),
+    linear-gradient(rgba(212, 175, 55, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(212, 175, 55, 0.045) 1px, transparent 1px),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E");
+  background-size: 100% 100%, 44px 44px, 44px 44px, 200px 200px;
+}
+
+/* Frosted Dark-Emerald Glass Panel */
+.glass-emerald {
+  background: linear-gradient(165deg, rgba(11, 34, 27, 0.84) 0%, rgba(5, 18, 14, 0.92) 100%);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(212, 175, 55, 0.35);
 }
 
 /* Warm Ivory Paper Board Surface with subtle grain */
 .ivory-paper-bg {
   background-color: #F4EFE6;
   background-image:
-    radial-gradient(circle at 50% 50%, rgba(255, 252, 245, 0.65) 0%, rgba(235, 226, 210, 0.45) 100%),
+    radial-gradient(circle at 50% 50%, rgba(255, 252, 245, 0.7) 0%, rgba(235, 226, 210, 0.45) 100%),
     url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
 }
 
-/* 3D CSS Dice */
+/* Gentle 3D Tabletop Perspective Stage (minimal foreshortening on top row) */
+.board-3d-stage {
+  perspective: 1800px;
+  perspective-origin: 50% 48%;
+}
+
+.board-3d-shell {
+  transform-style: preserve-3d;
+  transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.55s ease;
+}
+
+.board-3d-tilted {
+  transform: rotateX(9deg) translateY(-4px);
+  box-shadow:
+    0 2px 0 #C5A059,
+    0 5px 0 #7E5E24,
+    0 9px 0 #3E2A17,
+    0 13px 0 #1E1309,
+    0 34px 70px rgba(0, 0, 0, 0.82),
+    0 0 80px rgba(212, 175, 55, 0.15);
+}
+
+.board-2d-flat {
+  transform: rotateX(0deg) translateY(0px);
+  box-shadow:
+    0 2px 0 #A6823A,
+    0 24px 65px rgba(0, 0, 0, 0.72),
+    0 0 60px rgba(212, 175, 55, 0.1);
+}
+
+/* True 6-Faced CSS 3D Tumbling Die (Ivory & Brushed Gold) */
 .dice-scene {
-  width: 44px;
-  height: 44px;
-  perspective: 320px;
+  width: 52px;
+  height: 52px;
+  perspective: 460px;
 }
 
 .dice-cube {
@@ -54,45 +104,114 @@
   height: 100%;
   position: relative;
   transform-style: preserve-3d;
-  transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.92s cubic-bezier(0.18, 0.89, 0.24, 1.04);
 }
 
 .dice-face {
   position: absolute;
-  width: 44px;
-  height: 44px;
-  border-radius: 7px;
-  background: linear-gradient(145deg, #FAF7F0 0%, #EAE1D0 100%);
-  border: 1px solid #C5A059;
-  box-shadow: inset 0 0 6px rgba(30, 27, 24, 0.12);
+  width: 52px;
+  height: 52px;
+  border-radius: 9px;
+  background: linear-gradient(145deg, #FFFDF8 0%, #EFE6D4 65%, #DFD2B7 100%);
+  border: 1.5px solid #D4AF37;
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.9),
+    inset 0 -2px 6px rgba(30, 27, 24, 0.18);
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   grid-template-rows: repeat(3, 1fr);
-  padding: 6px;
+  padding: 7px;
   gap: 2px;
   backface-visibility: hidden;
 }
 
 .dice-pip {
-  width: 7px;
-  height: 7px;
+  width: 8.5px;
+  height: 8.5px;
   border-radius: 9999px;
-  background: #1E1B18;
+  background: radial-gradient(circle at 35% 35%, #3B342E 0%, #1E1B18 65%, #0D0B0A 100%);
   align-self: center;
   justify-self: center;
-  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.5);
+  box-shadow: inset 0 1.5px 2px rgba(0, 0, 0, 0.8), 0 0.5px 0 rgba(255, 255, 255, 0.6);
 }
 
 .dice-pip-red {
-  background: #A93226;
+  background: radial-gradient(circle at 35% 35%, #D94B3D 0%, #A93226 65%, #6E1C14 100%);
 }
 
-.dice-face-1 { transform: rotateY(0deg) translateZ(22px); }
-.dice-face-2 { transform: rotateY(90deg) translateZ(22px); }
-.dice-face-3 { transform: rotateX(90deg) translateZ(22px); }
-.dice-face-4 { transform: rotateX(-90deg) translateZ(22px); }
-.dice-face-5 { transform: rotateY(-90deg) translateZ(22px); }
-.dice-face-6 { transform: rotateY(180deg) translateZ(22px); }
+.dice-face-1 { transform: rotateY(0deg) translateZ(26px); }
+.dice-face-2 { transform: rotateY(90deg) translateZ(26px); }
+.dice-face-3 { transform: rotateX(90deg) translateZ(26px); }
+.dice-face-4 { transform: rotateX(-90deg) translateZ(26px); }
+.dice-face-5 { transform: rotateY(-90deg) translateZ(26px); }
+.dice-face-6 { transform: rotateY(180deg) translateZ(26px); }
+
+/* Lobby 3D Floating Miniature Showcase Animations */
+@keyframes floatIsometric {
+  0%, 100% {
+    transform: rotateX(56deg) rotateZ(-36deg) translateZ(0px);
+  }
+  50% {
+    transform: rotateX(58deg) rotateZ(-30deg) translateZ(14px);
+  }
+}
+
+@keyframes spinShowcaseDieA {
+  0% { transform: translateZ(52px) rotateX(15deg) rotateY(20deg) rotateZ(0deg); }
+  50% { transform: translateZ(68px) rotateX(195deg) rotateY(200deg) rotateZ(180deg); }
+  100% { transform: translateZ(52px) rotateX(375deg) rotateY(380deg) rotateZ(360deg); }
+}
+
+@keyframes spinShowcaseDieB {
+  0% { transform: translateZ(42px) rotateX(-20deg) rotateY(45deg) rotateZ(15deg); }
+  50% { transform: translateZ(58px) rotateX(-200deg) rotateY(225deg) rotateZ(-165deg); }
+  100% { transform: translateZ(42px) rotateX(-380deg) rotateY(405deg) rotateZ(-345deg); }
+}
+
+.lobby-iso-board {
+  transform-style: preserve-3d;
+  animation: floatIsometric 9s ease-in-out infinite;
+}
+
+.lobby-die-a {
+  transform-style: preserve-3d;
+  animation: spinShowcaseDieA 14s linear infinite;
+}
+
+.lobby-die-b {
+  transform-style: preserve-3d;
+  animation: spinShowcaseDieB 17s linear infinite;
+}
+
+@keyframes highwayFlow {
+  0% { stroke-dashoffset: 36; }
+  100% { stroke-dashoffset: 0; }
+}
+
+.highway-flow-dash {
+  animation: highwayFlow 2.4s linear infinite;
+}
+
+.camera-pan-layer {
+  transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: center center;
+  will-change: transform;
+}
+
+/* Custom Sleek Scrollbar for Live Game Feed */
+.luxury-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+.luxury-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+}
+.luxury-scroll::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 55, 0.35);
+  border-radius: 9999px;
+}
+.luxury-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 175, 55, 0.6);
+}
 
 /* Board 11x11 Grid */
 .monopoly-grid {

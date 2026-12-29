@@ -1,346 +1,92 @@
-import { BoardTileData, HKCard, PawnPreset, PropertyColorGroup } from './types';
+import { HKCard, PawnPreset, PropertyColorGroup, RoomState } from './types';
+import { BOARD_TILES } from './mtrNetwork';
+export {
+  BOARD_TILES,
+  HK_MAP_VIEWBOX,
+  JAIL_TILE_ID,
+  LINE_SEQUENCES,
+  MTR_LINE_META,
+  NETWORK_EDGES,
+  SALARY_STEP_MILESTONE,
+  START_TILE_ID,
+  getTileById,
+  resolveEdgeLineCode,
+} from './mtrNetwork';
 
 export const COLOR_GROUP_HEX: Record<PropertyColorGroup, string> = {
-  brown: '#7C4D3A',
-  lightBlue: '#5B9BD5',
-  magenta: '#B84A7F',
-  orange: '#D97736',
-  red: '#C0392B',
-  yellow: '#D4AC0D',
-  green: '#2E7D5B',
-  royalNavy: '#1F3A68',
+  central_core: '#2563EB',
+  hki_west: '#06B6D4',
+  wanchai_cwb: '#8B5CF6',
+  hki_east_biz: '#EF4444',
+  hki_far_east: '#B45309',
+  peak_south: '#D4AF37',
+  south_island: '#84CC16',
+  yau_tsim_mk: '#EC4899',
+  tst_hunghom: '#F97316',
+  west_kln: '#14B8A6',
+  ssp_meifoo: '#A855F7',
+  homantin_tkw: '#22D3EE',
+  klntong_mke: '#3B82F6',
+  kln_central: '#10B981',
+  kwuntong_east: '#F43F5E',
+  tko_north: '#C084FC',
+  tko_saikung: '#2DD4BF',
+  kwai_tsing: '#06B6D4',
+  tsuen_wan: '#F43F5E',
+  tuen_mun: '#D97706',
+  yuen_long: '#84CC16',
+  lantau: '#C084FC',
+  shatin_core: '#F97316',
+  shatin_east: '#2DD4BF',
+  shekmun_cityone: '#EAB308',
+  ma_on_shan: '#EC4899',
+  taipo_north: '#8B5CF6',
 };
 
 export const COLOR_GROUP_NAMES: Record<PropertyColorGroup, string> = {
-  brown: '九龍舊區',
-  lightBlue: '東九新界',
-  magenta: '油尖旺區',
-  orange: '西九紅磡',
-  red: '港島東區',
-  yellow: '灣仔跑馬地',
-  green: '南區半山',
-  royalNavy: '中環山頂',
+  central_core: '中環金融核心',
+  hki_west: '港島西區',
+  wanchai_cwb: '灣仔銅鑼灣',
+  hki_east_biz: '港島東商區',
+  hki_far_east: '筲箕灣柴灣',
+  peak_south: '山頂南區豪宅',
+  south_island: '南港島線',
+  yau_tsim_mk: '油尖旺核心',
+  tst_hunghom: '尖沙咀紅磡',
+  west_kln: '西九龍高鐵區',
+  ssp_meifoo: '深水埗美孚',
+  homantin_tkw: '何文田土瓜灣',
+  klntong_mke: '九龍塘旺角東',
+  kln_central: '黃大仙鑽石山',
+  kwuntong_east: '觀塘油塘',
+  tko_north: '將軍澳康城',
+  tko_saikung: '坑口清水灣',
+  kwai_tsing: '葵涌青衣',
+  tsuen_wan: '荃灣核心',
+  tuen_mun: '屯門天水圍',
+  yuen_long: '元朗錦上路',
+  lantau: '大嶼山東涌',
+  shatin_core: '大圍沙田',
+  shatin_east: '沙田圍車公廟',
+  shekmun_cityone: '第一城石門',
+  ma_on_shan: '馬鞍山烏溪沙',
+  taipo_north: '大埔北區',
 };
 
 export const PAWN_PRESETS: PawnPreset[] = [
-  { id: 'crown', label: '皇冠', color: '#B58938', accent: '#F4DFB0' },
-  { id: 'rook', label: '城堡', color: '#9B2C2C', accent: '#F8D7DA' },
-  { id: 'knight', label: '駿馬', color: '#1F4E78', accent: '#D0E4F7' },
-  { id: 'bishop', label: '主教', color: '#276749', accent: '#C6F6D5' },
+  { id: 'crown', label: '皇冠', color: '#E5B84B', accent: '#FFF3C4' },
+  { id: 'rook', label: '城堡', color: '#E11D48', accent: '#FFE4E6' },
+  { id: 'knight', label: '駿馬', color: '#0EA5E9', accent: '#E0F2FE' },
+  { id: 'bishop', label: '主教', color: '#10B981', accent: '#D1FAE5' },
 ];
 
 export const STARTING_CASH = 15000;
-export const GO_SALARY = 2000;
+export const WEEKLY_SALARY = 2000;
+export const GO_SALARY = WEEKLY_SALARY;
 export const JAIL_BAIL = 500;
 export const TURN_DURATION_MS = 30000;
 
-export const BOARD_TILES: BoardTileData[] = [
-  { id: 0, name: '起點', englishName: 'GO', type: 'go' },
-  {
-    id: 1,
-    name: '深水埗',
-    englishName: 'Sham Shui Po',
-    type: 'property',
-    colorGroup: 'brown',
-    price: 600,
-    rents: [20, 100, 300, 900, 1600, 2500],
-    houseCost: 500,
-    mortgageValue: 300,
-  },
-  { id: 2, name: '命運', englishName: 'Fate', type: 'fate' },
-  {
-    id: 3,
-    name: '鴨寮街',
-    englishName: 'Apliu Street',
-    type: 'property',
-    colorGroup: 'brown',
-    price: 600,
-    rents: [40, 200, 600, 1800, 3200, 4500],
-    houseCost: 500,
-    mortgageValue: 300,
-  },
-  { id: 4, name: '薪俸稅', englishName: 'Salaries Tax', type: 'tax', taxAmount: 2000 },
-  {
-    id: 5,
-    name: '旺角站',
-    englishName: 'Mong Kok MTR',
-    type: 'mtr',
-    price: 2000,
-    mortgageValue: 1000,
-  },
-  {
-    id: 6,
-    name: '觀塘',
-    englishName: 'Kwun Tong',
-    type: 'property',
-    colorGroup: 'lightBlue',
-    price: 1000,
-    rents: [60, 300, 900, 2700, 4000, 5500],
-    houseCost: 500,
-    mortgageValue: 500,
-  },
-  { id: 7, name: '機會', englishName: 'Chance', type: 'chance' },
-  {
-    id: 8,
-    name: '黃大仙',
-    englishName: 'Wong Tai Sin',
-    type: 'property',
-    colorGroup: 'lightBlue',
-    price: 1000,
-    rents: [60, 300, 900, 2700, 4000, 5500],
-    houseCost: 500,
-    mortgageValue: 500,
-  },
-  {
-    id: 9,
-    name: '沙田',
-    englishName: 'Sha Tin',
-    type: 'property',
-    colorGroup: 'lightBlue',
-    price: 1200,
-    rents: [80, 400, 1000, 3000, 4500, 6000],
-    houseCost: 500,
-    mortgageValue: 600,
-  },
-  { id: 10, name: '赤柱監獄', englishName: 'Stanley Prison', type: 'jail' },
-  {
-    id: 11,
-    name: '旺角',
-    englishName: 'Mong Kok',
-    type: 'property',
-    colorGroup: 'magenta',
-    price: 1400,
-    rents: [100, 500, 1500, 4500, 6250, 7500],
-    houseCost: 1000,
-    mortgageValue: 700,
-  },
-  {
-    id: 12,
-    name: '中華電力',
-    englishName: 'CLP Power',
-    type: 'utility',
-    price: 1500,
-    mortgageValue: 750,
-  },
-  {
-    id: 13,
-    name: '油麻地',
-    englishName: 'Yau Ma Tei',
-    type: 'property',
-    colorGroup: 'magenta',
-    price: 1400,
-    rents: [100, 500, 1500, 4500, 6250, 7500],
-    houseCost: 1000,
-    mortgageValue: 700,
-  },
-  {
-    id: 14,
-    name: '佐敦',
-    englishName: 'Jordan',
-    type: 'property',
-    colorGroup: 'magenta',
-    price: 1600,
-    rents: [120, 600, 1800, 5000, 7000, 9000],
-    houseCost: 1000,
-    mortgageValue: 800,
-  },
-  {
-    id: 15,
-    name: '尖沙咀站',
-    englishName: 'Tsim Sha Tsui MTR',
-    type: 'mtr',
-    price: 2000,
-    mortgageValue: 1000,
-  },
-  {
-    id: 16,
-    name: '紅磡',
-    englishName: 'Hung Hom',
-    type: 'property',
-    colorGroup: 'orange',
-    price: 1800,
-    rents: [140, 700, 2000, 5500, 7500, 9500],
-    houseCost: 1000,
-    mortgageValue: 900,
-  },
-  { id: 17, name: '命運', englishName: 'Fate', type: 'fate' },
-  {
-    id: 18,
-    name: '尖沙咀',
-    englishName: 'Tsim Sha Tsui',
-    type: 'property',
-    colorGroup: 'orange',
-    price: 1800,
-    rents: [140, 700, 2000, 5500, 7500, 9500],
-    houseCost: 1000,
-    mortgageValue: 900,
-  },
-  {
-    id: 19,
-    name: '西九龍',
-    englishName: 'West Kowloon',
-    type: 'property',
-    colorGroup: 'orange',
-    price: 2000,
-    rents: [160, 800, 2200, 6000, 8000, 10000],
-    houseCost: 1000,
-    mortgageValue: 1000,
-  },
-  { id: 20, name: '維多利亞公園', englishName: 'Victoria Park', type: 'freeParking' },
-  {
-    id: 21,
-    name: '北角',
-    englishName: 'North Point',
-    type: 'property',
-    colorGroup: 'red',
-    price: 2200,
-    rents: [180, 900, 2500, 7000, 8750, 10500],
-    houseCost: 1500,
-    mortgageValue: 1100,
-  },
-  { id: 22, name: '機會', englishName: 'Chance', type: 'chance' },
-  {
-    id: 23,
-    name: '太古',
-    englishName: 'Tai Koo',
-    type: 'property',
-    colorGroup: 'red',
-    price: 2200,
-    rents: [180, 900, 2500, 7000, 8750, 10500],
-    houseCost: 1500,
-    mortgageValue: 1100,
-  },
-  {
-    id: 24,
-    name: '銅鑼灣',
-    englishName: 'Causeway Bay',
-    type: 'property',
-    colorGroup: 'red',
-    price: 2400,
-    rents: [200, 1000, 3000, 7500, 9250, 11000],
-    houseCost: 1500,
-    mortgageValue: 1200,
-  },
-  {
-    id: 25,
-    name: '銅鑼灣站',
-    englishName: 'Causeway Bay MTR',
-    type: 'mtr',
-    price: 2000,
-    mortgageValue: 1000,
-  },
-  {
-    id: 26,
-    name: '灣仔',
-    englishName: 'Wan Chai',
-    type: 'property',
-    colorGroup: 'yellow',
-    price: 2600,
-    rents: [220, 1100, 3300, 8000, 9750, 11500],
-    houseCost: 1500,
-    mortgageValue: 1300,
-  },
-  {
-    id: 27,
-    name: '金鐘',
-    englishName: 'Admiralty',
-    type: 'property',
-    colorGroup: 'yellow',
-    price: 2600,
-    rents: [220, 1100, 3300, 8000, 9750, 11500],
-    houseCost: 1500,
-    mortgageValue: 1300,
-  },
-  {
-    id: 28,
-    name: '水務署',
-    englishName: 'Water Supplies',
-    type: 'utility',
-    price: 1500,
-    mortgageValue: 750,
-  },
-  {
-    id: 29,
-    name: '跑馬地',
-    englishName: 'Happy Valley',
-    type: 'property',
-    colorGroup: 'yellow',
-    price: 2800,
-    rents: [240, 1200, 3600, 8500, 10250, 12000],
-    houseCost: 1500,
-    mortgageValue: 1400,
-  },
-  { id: 30, name: '入獄', englishName: 'Go To Jail', type: 'goToJail' },
-  {
-    id: 31,
-    name: '淺水灣',
-    englishName: 'Repulse Bay',
-    type: 'property',
-    colorGroup: 'green',
-    price: 3000,
-    rents: [260, 1300, 3900, 9000, 11000, 12750],
-    houseCost: 2000,
-    mortgageValue: 1500,
-  },
-  {
-    id: 32,
-    name: '清水灣',
-    englishName: 'Clear Water Bay',
-    type: 'property',
-    colorGroup: 'green',
-    price: 3000,
-    rents: [260, 1300, 3900, 9000, 11000, 12750],
-    houseCost: 2000,
-    mortgageValue: 1500,
-  },
-  { id: 33, name: '命運', englishName: 'Fate', type: 'fate' },
-  {
-    id: 34,
-    name: '半山區',
-    englishName: 'Mid-Levels',
-    type: 'property',
-    colorGroup: 'green',
-    price: 3200,
-    rents: [280, 1500, 4500, 10000, 12000, 14000],
-    houseCost: 2000,
-    mortgageValue: 1600,
-  },
-  {
-    id: 35,
-    name: '中環站',
-    englishName: 'Central MTR',
-    type: 'mtr',
-    price: 2000,
-    mortgageValue: 1000,
-  },
-  { id: 36, name: '機會', englishName: 'Chance', type: 'chance' },
-  {
-    id: 37,
-    name: '中環',
-    englishName: 'Central',
-    type: 'property',
-    colorGroup: 'royalNavy',
-    price: 3500,
-    rents: [350, 1750, 5000, 11000, 13000, 15000],
-    houseCost: 2000,
-    mortgageValue: 1750,
-  },
-  { id: 38, name: '差餉', englishName: 'Rates', type: 'tax', taxAmount: 1000 },
-  {
-    id: 39,
-    name: '太平山頂',
-    englishName: 'The Peak',
-    type: 'property',
-    colorGroup: 'royalNavy',
-    price: 4000,
-    rents: [500, 2000, 6000, 14000, 17000, 20000],
-    houseCost: 2000,
-    mortgageValue: 2000,
-  },
-];
-
 export const HK_CARDS: HKCard[] = [
-  // Chance (機會)
   {
     id: 'ch-1',
     deck: 'chance',
@@ -358,9 +104,9 @@ export const HK_CARDS: HKCard[] = [
   {
     id: 'ch-3',
     deck: 'chance',
-    title: '中環直通車',
-    description: '乘搭機場快綫直達中環站，經過起點照領 $2,000',
-    moveTo: 35,
+    title: '機場快綫直達香港站',
+    description: '乘搭機場快綫直達香港站（中環核心樞紐）',
+    moveTo: 2,
   },
   {
     id: 'ch-4',
@@ -369,7 +115,55 @@ export const HK_CARDS: HKCard[] = [
     description: '匯控宣佈派發特別股息，收取 +$1,200',
     cashDelta: 1200,
   },
-  // Fate (命運)
+  {
+    id: 'ch-5',
+    deck: 'chance',
+    title: '物業收租紅利',
+    description: '每幅未按揭物業派發 $150（最低 $300，最高 $1,500）',
+    customEffect: 'RENT_BONUS',
+  },
+  {
+    id: 'ch-6',
+    deck: 'chance',
+    title: '樓盤轉售佣金',
+    description: '每級已建洋房／酒店收取 $200（最低 $300，最高 $1,600）',
+    customEffect: 'HOUSE_BONUS',
+  },
+  {
+    id: 'ch-7',
+    deck: 'chance',
+    title: '全民派消費券',
+    description: '全體玩家各得 $300，你再額外獲得 $500（共 +$800）',
+    customEffect: 'VOUCHER_ALL',
+  },
+  {
+    id: 'ch-8',
+    deck: 'chance',
+    title: '港鐵紅股派發',
+    description: '獲贈 2 股 0066 港鐵公司（以現價計入成本）',
+    customEffect: 'MTR_SHARES',
+  },
+  {
+    id: 'ch-9',
+    deck: 'chance',
+    title: '藍籌重磅利好',
+    description: '隨機一隻藍籌股（0005 / 0001 / 0066）即時急升 +8%',
+    customEffect: 'BLUECHIP_UP',
+  },
+  {
+    id: 'ch-10',
+    deck: 'chance',
+    title: '順風再擲一次',
+    description: '鐵路暢通無阻，本回合即時獲得額外一次擲骰機會',
+    customEffect: 'EXTRA_ROLL',
+  },
+  {
+    id: 'ch-11',
+    deck: 'chance',
+    title: '覓地快線直達',
+    description: '沿路線飛往最近的無主官地（全場售罄則改派 $500）',
+    customEffect: 'JUMP_UNOWNED',
+  },
   {
     id: 'fa-1',
     deck: 'fate',
@@ -401,8 +195,8 @@ export const HK_CARDS: HKCard[] = [
   {
     id: 'fa-5',
     deck: 'fate',
-    title: '過關直達起點',
-    description: '生意順利提前返抵起點，領取 $2,000',
+    title: '直達金鐘超級樞紐',
+    description: '生意順利提前返抵金鐘起點樞紐',
     moveTo: 0,
   },
   {
@@ -412,7 +206,147 @@ export const HK_CARDS: HKCard[] = [
     description: '帳目有疑點，即刻前往赤柱監獄協助調查',
     goToJail: true,
   },
+  {
+    id: 'fa-7',
+    deck: 'fate',
+    title: '訊號故障延誤',
+    description: '列車慢行，下一次擲骰上限鎖定為 1–3 點',
+    customEffect: 'SLOW_NEXT_ROLL',
+  },
+  {
+    id: 'fa-8',
+    deck: 'fate',
+    title: '十號風球懸掛',
+    description: '全線港股即時急挫 -5%',
+    customEffect: 'TYPHOON_ALL_DOWN',
+  },
+  {
+    id: 'fa-9',
+    deck: 'fate',
+    title: '細價股斬倉潮',
+    description: '8888 旺角細價股即時暴跌 -12%',
+    customEffect: 'PENNY_DOWN',
+  },
+  {
+    id: 'fa-10',
+    deck: 'fate',
+    title: '科技板塊回吐',
+    description: '0700 騰訊控股即時回吐 -8%',
+    customEffect: 'TECH_DOWN',
+  },
+  {
+    id: 'fa-11',
+    deck: 'fate',
+    title: '樓宇強制驗窗',
+    description: '每級洋房／酒店繳交 $200（最低 $200，最高 $2,000）',
+    customEffect: 'WINDOW_INSPECT',
+  },
+  {
+    id: 'fa-12',
+    deck: 'fate',
+    title: '屋苑漏水索償',
+    description: '向每位其他在場玩家賠償 $200',
+    customEffect: 'LEAK_PAY_ALL',
+  },
+  {
+    id: 'fa-13',
+    deck: 'fate',
+    title: '補繳印花稅',
+    description: '繳交現有現金 10%（最低 $300，最高 $1,500）',
+    customEffect: 'STAMP_DUTY',
+  },
+  {
+    id: 'fa-14',
+    deck: 'fate',
+    title: '善款接濟基層',
+    description: '向全場現金最少的玩家捐贈 $400（若自己最少則免）',
+    customEffect: 'CHARITY_LOWEST',
+  },
+  {
+    id: 'fa-15',
+    deck: 'fate',
+    title: '意外執返八達通',
+    description: '失而復得，意外取回 +$300',
+    cashDelta: 300,
+  },
 ];
+
+export interface BuildEligibility {
+  canBuild: boolean;
+  reason?: string;
+  ownedInGroup: number;
+  totalInGroup: number;
+  cost: number;
+  nextLevelLabel: string;
+}
+
+export function getBuildEligibility(
+  roomState: RoomState,
+  playerId: string | null,
+  tileId: number
+): BuildEligibility {
+  const tile = BOARD_TILES.find((t) => t.id === tileId);
+  if (!tile || tile.type !== 'property' || !tile.colorGroup || !tile.houseCost) {
+    return {
+      canBuild: false,
+      reason: '此站不可加建',
+      ownedInGroup: 0,
+      totalInGroup: 0,
+      cost: 0,
+      nextLevelLabel: '加建洋房',
+    };
+  }
+
+  const groupTiles = BOARD_TILES.filter((t) => t.colorGroup === tile.colorGroup);
+  const totalInGroup = groupTiles.length;
+  const prop = roomState.properties[tileId];
+  const ownedInGroup = playerId
+    ? groupTiles.filter((t) => roomState.properties[t.id]?.ownerId === playerId).length
+    : 0;
+  const cost = tile.houseCost;
+  const nextLevelLabel = prop && prop.houses === 4 ? '升級五星酒店' : '加建洋房';
+
+  if (!playerId || !prop || prop.ownerId !== playerId) {
+    return { canBuild: false, reason: '非你持有之物業', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (prop.mortgaged) {
+    return { canBuild: false, reason: '已按揭', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (prop.houses >= 5) {
+    return { canBuild: false, reason: '已達最高級', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (roomState.phase === 'MARKET_SESSION') {
+    return { canBuild: false, reason: '週一集體開市中', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (roomState.phase === 'AUCTION') {
+    return { canBuild: false, reason: '拍賣進行中', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (roomState.phase === 'GAME_OVER') {
+    return { canBuild: false, reason: '遊戲已結束', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  const active = roomState.players[roomState.currentTurnIndex];
+  if (!active || active.id !== playerId) {
+    return { canBuild: false, reason: '非你的回合', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (active.position !== tileId) {
+    return { canBuild: false, reason: '需踩返此格先可加建', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (roomState.upgradedThisLanding) {
+    return { canBuild: false, reason: '本次停留已加建過', ownedInGroup, totalInGroup, cost, nextLevelLabel };
+  }
+  if (active.cash < cost) {
+    return {
+      canBuild: false,
+      reason: `現金不足（差 ${formatHKD(cost - active.cash)}）`,
+      ownedInGroup,
+      totalInGroup,
+      cost,
+      nextLevelLabel,
+    };
+  }
+
+  return { canBuild: true, ownedInGroup, totalInGroup, cost, nextLevelLabel };
+}
 
 export function formatHKD(amount: number): string {
   const sign = amount < 0 ? '-' : '';

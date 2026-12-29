@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import {
   Compass,
   Droplets,
@@ -12,7 +13,7 @@ import {
 } from 'lucide-react';
 import { COLOR_GROUP_HEX, formatHKD } from '@shared/boardData';
 import { BoardTileData, PlayerState, PropertyState } from '@shared/types';
-import { HouseSilhouette, MtrEmblem } from './SvgIcons';
+import { MtrEmblem } from './SvgIcons';
 
 export type BoardSide = 'bottom' | 'left' | 'top' | 'right' | 'corner';
 
@@ -27,6 +28,38 @@ interface BoardTileProps {
   onClick: (tile: BoardTileData) => void;
 }
 
+/* Crisp Isometric 3D Miniature House / Hotel Blocks that pop up on build */
+const Building3D: React.FC<{ isHotel?: boolean }> = ({ isHotel = false }) => (
+  <motion.div
+    initial={{ scale: 0, y: 6 }}
+    animate={{ scale: 1, y: 0 }}
+    transition={{ type: 'spring', stiffness: 420, damping: 20 }}
+    className="relative shrink-0"
+    style={{
+      width: isHotel ? '12px' : '8px',
+      height: isHotel ? '10px' : '8px',
+    }}
+    title={isHotel ? '五星酒店' : '洋房'}
+  >
+    <div
+      className="w-full h-full rounded-[2px]"
+      style={
+        isHotel
+          ? {
+              background: 'linear-gradient(135deg, #FFF3C4 0%, #D4AF37 52%, #9B7420 100%)',
+              boxShadow: '1.5px 2px 0 #5C4312, 0 3px 5px rgba(0,0,0,0.45)',
+              border: '0.8px solid #FFF8DC',
+            }
+          : {
+              background: 'linear-gradient(135deg, #6EE7B7 0%, #1F7A54 55%, #0E4730 100%)',
+              boxShadow: '1.5px 1.5px 0 #07291B, 0 2px 3px rgba(0,0,0,0.4)',
+              border: '0.6px solid #D1FAE5',
+            }
+      }
+    />
+  </motion.div>
+);
+
 export const BoardTile: React.FC<BoardTileProps> = ({
   tile,
   side,
@@ -39,7 +72,6 @@ export const BoardTile: React.FC<BoardTileProps> = ({
 }) => {
   const bandColor = tile.colorGroup ? COLOR_GROUP_HEX[tile.colorGroup] : undefined;
 
-  // Determine flex direction so the color band is a true flex child (never overlaps text)
   const isVertical = side === 'left' || side === 'right';
   const propertyFlexClass =
     side === 'bottom'
@@ -64,24 +96,23 @@ export const BoardTile: React.FC<BoardTileProps> = ({
       type="button"
       onClick={() => onClick(tile)}
       style={{ gridColumn, gridRow }}
-      className={`group relative ivory-paper-bg border border-[#C5A059]/65 text-[#1E1B18] transition-all duration-150 focus:outline-none overflow-hidden select-none ${
+      className={`group relative ivory-paper-bg border border-[#C5A059]/65 text-[#1E1B18] transition-all duration-150 focus:outline-none overflow-hidden select-none cursor-pointer ${
         isHighlighted
-          ? 'ring-2 ring-[#C5A059] ring-inset z-10 brightness-[1.03]'
-          : 'hover:brightness-[1.02] hover:z-10'
+          ? 'ring-2 ring-[#D4AF37] ring-inset z-10 brightness-[1.04]'
+          : 'hover:brightness-[1.03] hover:z-10'
       }`}
       title={`${tile.name}${tile.price ? ` (${formatHKD(tile.price)})` : ''}`}
     >
       {/* Subtle owner tint border */}
       {owner && (
         <span
-          className="pointer-events-none absolute inset-0 opacity-15"
+          className="pointer-events-none absolute inset-0 opacity-20"
           style={{ boxShadow: `inset 0 0 0 2.5px ${owner.color}` }}
         />
       )}
 
       {/* Tile Interior */}
       {tile.type === 'property' ? (
-        // STRICT 3-ELEMENT RULE: Color Band + Short HK Place Name + Price
         <div className={`w-full h-full flex ${propertyFlexClass}`}>
           {bandColor && (
             <div
@@ -89,12 +120,12 @@ export const BoardTile: React.FC<BoardTileProps> = ({
               style={{ backgroundColor: bandColor }}
             >
               {propertyState && propertyState.houses > 0 && (
-                <div className={`flex ${isVertical ? 'flex-col' : 'flex-row'} items-center gap-[1px] text-[#F4EFE6]`}>
+                <div className={`flex ${isVertical ? 'flex-col' : 'flex-row'} items-center gap-[2px]`}>
                   {propertyState.houses === 5 ? (
-                    <HouseSilhouette isHotel className="w-2.5 h-2.5 drop-shadow-sm" />
+                    <Building3D isHotel />
                   ) : (
                     Array.from({ length: propertyState.houses }).map((_, i) => (
-                      <HouseSilhouette key={i} className="w-2 h-2 drop-shadow-sm" />
+                      <Building3D key={i} />
                     ))
                   )}
                 </div>

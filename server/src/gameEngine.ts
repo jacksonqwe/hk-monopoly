@@ -1,35 +1,57 @@
 import {
   BOARD_TILES,
-  GO_SALARY,
+  COLOR_GROUP_NAMES,
   HK_CARDS,
   JAIL_BAIL,
+  JAIL_TILE_ID,
+  MTR_LINE_META,
   PAWN_PRESETS,
   STARTING_CASH,
+  START_TILE_ID,
   TURN_DURATION_MS,
+  WEEKLY_SALARY,
   formatHKD,
+  getTileById,
+  resolveEdgeLineCode,
 } from '../../shared/boardData';
 import {
+  ANTIQUE_APPRAISER_NOTES,
+  ANTIQUE_CLUES,
+  ANTIQUE_LOTS,
+  ANTIQUE_TIER_CONFIG,
+  ANTIQUE_TIER_LABELS,
   AUCTION_DURATION_MS,
-  CASINO_STAKES,
-  HK_HORSES,
+  CHANCE_RARE_WEIGHTS,
   HK_STOCKS,
   MARKET_NEWS_POOL,
-  STOCK_DIVIDEND_RATE,
+  MARKET_SESSION_DURATION_MS,
+  SPECIAL_ITEMS,
+  WEEKLY_DIVIDEND_RATE,
+  buildCandle,
   createInitialStocks,
+  getDayScheduleInfo,
+  getNextTradingDayTarget,
 } from '../../shared/phase2Data';
 import {
+  AdminActionType,
+  AntiqueClue,
+  AntiqueRevealPayload,
+  AntiqueTier,
+  AuctionItem,
+  CardRevealPayload,
   CashDeltaEvent,
-  HorseRaceResult,
+  HKCard,
+  LandingFeedbackPayload,
   PawnEmblem,
   PlayerState,
   PropertyColorGroup,
   RoomState,
-  SicBoBetType,
-  SicBoResult,
+  SpecialItemType,
   ToastEvent,
 } from '../../shared/types';
 
 const BOT_NAMES = ['李嘉誠 AI', '包玉剛 AI', '何鴻燊 AI', '霍英東 AI'];
+export const CHANCE_INSIDER_TIP_PROBABILITY = 0.12; // 12% chance to draw INSIDER_TIP from 機會 deck
 
 function randomId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
@@ -52,9 +74,21 @@ export class GameRoom {
   private autoPlayTimer: ReturnType<typeof setTimeout> | null = null;
   private auctionTimer: ReturnType<typeof setTimeout> | null = null;
   private botAuctionTimer: ReturnType<typeof setTimeout> | null = null;
-  private casinoTimer: ReturnType<typeof setTimeout> | null = null;
+  private marketSessionTimer: ReturnType<typeof setTimeout> | null = null;
+  private marketAiSettled = false;
+  private lastWeeklyPayoutWeek = 1;
   private lobbyDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextMarketNewsTurn = 4;
+  private pendingSurgeStockCode: string | null = null;
+  private pendingSurgeTargetDay: number | null = null;
+  private saturdayAuctionPool: number[] = [];
+  // Strictly server-side secret for live antique blind-appraisal auctions (NEVER serialized into RoomState)
+  private pendingAntiqueSecret: {
+    auctionId: string;
+    tier: AntiqueTier;
+    trueValue: number;
+    appraiserNote: string;
+  } | null = null;
   private onBroadcast: (roomId: string, state: RoomState) => void;
   private onRoomEmpty?: (roomId: string) => void;
 
@@ -80,7 +114,9 @@ export class GameRoom {
           emblem: preset.id,
           color: preset.color,
           cash: STARTING_CASH,
-          position: 0,
+          position: START_TILE_ID,
+          lastTileId: null,
+          stepsTowardSalary: 0,
           inJail: false,
           jailTurns: 0,
           isBankrupt: false,
@@ -89,27 +125,38 @@ export class GameRoom {
           connected: true,
           seatIndex: 0,
           holdings: {},
+          inventory: [],
+          insiderTip: null,
         },
       ],
       properties: {},
       currentTurnIndex: 0,
       turnNumber: 0,
       lastDice: null,
-      consecutiveDoubles: 0,
       turnExpiresAt: null,
       turnDurationMs,
       pendingAction: null,
+      pendingPathChoice: null,
+      upgradedThisLanding: false,
       winnerId: null,
       lastMove: null,
       lastToast: null,
       recentDeltas: [],
+      recentCardReveals: [],
+      recentAntiqueReveals: [],
+      lastLandingFeedback: null,
+      adminEnabled: process.env.NODE_ENV !== 'production',
+      forcedNextRoll: null,
       // Phase 2
       auction: null,
       lastAuctionOutcome: null,
       stocks: createInitialStocks(),
       lastMarketNews: null,
-      casinoUsedThisTurn: false,
-      lastCasinoResult: null,
+      marketSession: null,
+      // Daily Calendar
+      dayNumber: 1,
+      weekNumber: 1,
+      dayOfWeek: 1,
     };
 
     this.socketByPlayerId.set(hostPlayer.id, hostPlayer.socketId);
@@ -142,7 +189,9 @@ export class GameRoom {
       emblem: chosenPreset.id,
       color: chosenPreset.color,
       cash: STARTING_CASH,
-      position: 0,
+      position: START_TILE_ID,
+      lastTileId: null,
+      stepsTowardSalary: 0,
       inJail: false,
       jailTurns: 0,
       isBankrupt: false,
@@ -151,6 +200,8 @@ export class GameRoom {
       connected: true,
       seatIndex: this.state.players.length,
       holdings: {},
+      inventory: [],
+      insiderTip: null,
     };
 
     this.state.players.push(newPlayer);
@@ -174,7 +225,7 @@ export class GameRoom {
     const usedEmblems = new Set(this.state.players.map((p) => p.emblem));
     const preset = PAWN_PRESETS.find((p) => !usedEmblems.has(p.id)) ?? PAWN_PRESETS[0];
     const usedNames = new Set(this.state.players.map((p) => p.name));
-    const botName = BOT_NAMES.find((n) => !usedNames.has(n)) ?? `香江AI ${this.state.players.length + 1}`;
+    const botName = BOT_NAMES.find((n) => !usedNames.has(n)) ?? `香港AI ${this.state.players.length + 1}`;
 
     const bot: PlayerState = {
       id: randomId('bot'),
@@ -182,7 +233,9 @@ export class GameRoom {
       emblem: preset.id,
       color: preset.color,
       cash: STARTING_CASH,
-      position: 0,
+      position: START_TILE_ID,
+      lastTileId: null,
+      stepsTowardSalary: 0,
       inJail: false,
       jailTurns: 0,
       isBankrupt: false,
@@ -191,10 +244,12 @@ export class GameRoom {
       connected: true,
       seatIndex: this.state.players.length,
       holdings: {},
+      inventory: [],
+      insiderTip: null,
     };
 
     this.state.players.push(bot);
-    this.setToast(`已加入電腦對手 ${bot.name}`, 'neutral');
+    this.setToast(`加入 ${bot.name}`, 'neutral');
     this.broadcast();
     return { ok: true };
   }
@@ -291,7 +346,7 @@ export class GameRoom {
       this.state.winnerId = alive[0]?.id ?? null;
       this.state.turnExpiresAt = null;
       if (alive[0]) {
-        this.setToast(`恭喜 ${alive[0].name} 成為新一代香江大亨！`, 'gold');
+        this.setToast(`恭喜 ${alive[0].name} 成為新一代香港大亨！`, 'gold');
       }
       this.broadcast();
       return { ok: true };
@@ -318,6 +373,16 @@ export class GameRoom {
         return { ok: true };
       }
       this.broadcast();
+      return { ok: true };
+    }
+
+    // Handle active MARKET_SESSION cleanly if forfeiting player left
+    if (this.state.phase === 'MARKET_SESSION' && this.state.marketSession?.active) {
+      this.state.marketSession.readyPlayerIds = this.state.marketSession.readyPlayerIds.filter(
+        (id) => id !== playerId
+      );
+      this.broadcast();
+      this.checkMarketSessionReady();
       return { ok: true };
     }
 
@@ -377,7 +442,15 @@ export class GameRoom {
     this.broadcast();
   }
 
+  public hasValidSession(playerId: string): boolean {
+    if (this.state.phase === 'GAME_OVER') return false;
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBot);
+    if (!player || player.isBankrupt) return false;
+    return true;
+  }
+
   public reconnectPlayer(playerId: string, socketId: string): boolean {
+    if (!this.hasValidSession(playerId)) return false;
     const player = this.state.players.find((p) => p.id === playerId && !p.isBot);
     if (!player) return false;
     this.clearLobbyDisconnectTimer(playerId);
@@ -421,6 +494,12 @@ export class GameRoom {
     this.setToast(`${player.name} 已離線，自動啟用托管模式`, 'neutral');
     this.broadcast();
 
+    if (this.state.phase === 'MARKET_SESSION') {
+      this.broadcast();
+      this.checkMarketSessionReady();
+      return;
+    }
+
     if (this.state.phase === 'AUCTION') {
       this.scheduleBotAuctionDecisions();
       return;
@@ -441,6 +520,11 @@ export class GameRoom {
       'neutral'
     );
     this.broadcast();
+
+    if (this.state.phase === 'MARKET_SESSION' && player.isAutoPlay) {
+      this.checkMarketSessionReady();
+      return;
+    }
 
     if (this.state.phase === 'AUCTION' && player.isAutoPlay) {
       this.scheduleBotAuctionDecisions();
@@ -473,20 +557,37 @@ export class GameRoom {
     this.state.turnNumber = 1;
     this.state.properties = {};
     this.state.lastDice = null;
-    this.state.consecutiveDoubles = 0;
     this.state.winnerId = null;
     this.state.lastMove = null;
     this.state.recentDeltas = [];
+    this.state.recentCardReveals = [];
+    this.state.lastLandingFeedback = null;
+    this.state.forcedNextRoll = null;
     this.state.auction = null;
     this.state.lastAuctionOutcome = null;
     this.state.stocks = createInitialStocks();
     this.state.lastMarketNews = null;
-    this.state.casinoUsedThisTurn = false;
-    this.state.lastCasinoResult = null;
+    this.state.marketSession = null;
+    this.state.upgradedThisLanding = false;
+    this.state.dayNumber = 1;
+    this.state.weekNumber = 1;
+    this.state.dayOfWeek = 1;
+    this.lastWeeklyPayoutWeek = 1;
+    this.pendingSurgeStockCode = null;
+    this.pendingSurgeTargetDay = null;
+    this.saturdayAuctionPool = [];
     this.nextMarketNewsTurn = 4 + Math.floor(Math.random() * 3);
+    for (const p of this.state.players) {
+      p.position = START_TILE_ID;
+      p.lastTileId = null;
+      p.stepsTowardSalary = 0;
+      p.holdings = {};
+      p.inventory = [];
+      p.insiderTip = null;
+    }
 
-    this.setToast(`遊戲開始！輪到 ${this.state.players[0].name}`, 'gold');
-    this.enterWaitingRoll();
+    // Week 1 Monday starts with the Collective Market Open Phase
+    this.startMarketSession();
     return { ok: true };
   }
 
@@ -515,6 +616,10 @@ export class GameRoom {
       clearTimeout(this.botAuctionTimer);
       this.botAuctionTimer = null;
     }
+    if (this.marketSessionTimer) {
+      clearTimeout(this.marketSessionTimer);
+      this.marketSessionTimer = null;
+    }
   }
 
   private armTurnTimer(customMs?: number): void {
@@ -533,11 +638,25 @@ export class GameRoom {
     }
     const active = this.getActivePlayer();
     if (!active) return;
-    if (this.state.phase !== 'WAITING_ROLL' && this.state.phase !== 'ACTION_REQUIRED' && this.state.phase !== 'END_TURN') {
+    if (
+      this.state.phase !== 'WAITING_ROLL' &&
+      this.state.phase !== 'CHOOSING_PATH' &&
+      this.state.phase !== 'ACTION_REQUIRED' &&
+      this.state.phase !== 'END_TURN'
+    ) {
       return;
     }
     if (active.isBot || active.isAutoPlay || !active.connected) {
-      const delay = active.isBot ? 1150 : 1000;
+      const isCardReveal =
+        this.state.phase === 'ACTION_REQUIRED' &&
+        this.state.pendingAction?.type === 'CARD_REVEAL';
+      const delay = isCardReveal
+        ? 4200
+        : this.state.phase === 'CHOOSING_PATH'
+          ? 1100
+          : active.isBot
+            ? 1300
+            : 1150;
       this.autoPlayTimer = setTimeout(() => {
         this.performAutoAction(active, false);
       }, delay);
@@ -566,6 +685,12 @@ export class GameRoom {
       return;
     }
 
+    if (this.state.phase === 'CHOOSING_PATH' && this.state.pendingPathChoice) {
+      const chosen = this.pickSmartBranch(player, this.state.pendingPathChoice.options);
+      this.choosePath(player.id, chosen);
+      return;
+    }
+
     if (this.state.phase === 'ACTION_REQUIRED' && this.state.pendingAction) {
       const action = this.state.pendingAction;
       if (action.type === 'BUY_PROPERTY') {
@@ -582,6 +707,38 @@ export class GameRoom {
         this.confirmCard(player.id);
         return;
       }
+      if (action.type === 'RENT_SHIELD_CHOICE') {
+        const rent = action.price ?? 0;
+        const shouldUse = rent >= 800 || rent > player.cash * 0.25;
+        this.respondCardChoice(player.id, shouldUse);
+        return;
+      }
+      if (action.type === 'TAX_WAIVER_CHOICE') {
+        const tax = action.price ?? 1000;
+        const shouldUse = player.cash < 5000 || tax >= 1000;
+        this.respondCardChoice(player.id, shouldUse);
+        return;
+      }
+      if (action.type === 'SUPPLY_CHOICE') {
+        // AI draws a Chance card if cash is comfortable, otherwise takes $400
+        this.respondCardChoice(player.id, player.cash >= 3000);
+        return;
+      }
+      if (action.type === 'BUILD_OR_END') {
+        const cost = action.price ?? 0;
+        if (player.isBot && !isTimeout && action.tileId !== undefined) {
+          if (action.hasFreeBuildVoucher && (cost >= 1000 || player.cash < cost * 2.5)) {
+            this.respondCardChoice(player.id, true);
+            return;
+          }
+          if (action.canAfford && player.cash >= cost * 2.5) {
+            this.buildHouse(player.id, action.tileId);
+            return;
+          }
+        }
+        this.skipBuild(player.id);
+        return;
+      }
     }
 
     if (this.state.phase === 'END_TURN') {
@@ -593,24 +750,43 @@ export class GameRoom {
     this.clearAllTimers();
     this.state.phase = 'WAITING_ROLL';
     this.state.pendingAction = null;
+    this.state.pendingPathChoice = null;
+    this.state.upgradedThisLanding = false;
     this.armTurnTimer();
     this.broadcast();
     this.scheduleAutoActionIfNeeded();
   }
 
-  private payGoSalaryAndDividends(player: PlayerState): void {
-    this.applyCashDelta(player.id, GO_SALARY, '經過起點薪金', 0);
-    const portfolioValue = this.getPortfolioValue(player);
-    if (portfolioValue > 0) {
-      const dividend = Math.max(10, Math.round(portfolioValue * STOCK_DIVIDEND_RATE));
-      this.applyCashDelta(player.id, dividend, '港股 5% 股息', 0);
-      this.setToast(
-        `${player.name} 經過起點領取 ${formatHKD(GO_SALARY)} 及港股派息 ${formatHKD(dividend)}`,
-        'emerald'
-      );
-    } else {
-      this.setToast(`${player.name} 經過起點，領取 ${formatHKD(GO_SALARY)}`, 'emerald');
+  private runWeeklyMondayPayout(): string | null {
+    // Only pay starting Week 2 Monday, guarded against double-payout for the same week
+    if (
+      this.state.dayOfWeek !== 1 ||
+      this.state.weekNumber < 2 ||
+      this.lastWeeklyPayoutWeek >= this.state.weekNumber
+    ) {
+      return null;
     }
+
+    this.lastWeeklyPayoutWeek = this.state.weekNumber;
+    const dividendPct = Math.round(WEEKLY_DIVIDEND_RATE * 100);
+    const dividendNotes: string[] = [];
+
+    for (const p of this.state.players) {
+      if (p.isBankrupt) continue;
+      this.applyCashDelta(p.id, WEEKLY_SALARY, '週一固定週薪', START_TILE_ID);
+
+      const portfolioValue = this.getPortfolioValue(p);
+      if (portfolioValue > 0) {
+        const dividend = Math.round(portfolioValue * WEEKLY_DIVIDEND_RATE);
+        if (dividend > 0) {
+          this.applyCashDelta(p.id, dividend, `週一港股 ${dividendPct}% 股息`, START_TILE_ID);
+          dividendNotes.push(`${p.name} 股息 +${formatHKD(dividend)}`);
+        }
+      }
+    }
+
+    const divSuffix = dividendNotes.length > 0 ? `（${dividendNotes.join('、')}）` : '（按開市前持股計算）';
+    return `第 ${this.state.weekNumber} 週 · 星期一：已發放週薪 ${formatHKD(WEEKLY_SALARY)} 及 ${dividendPct}% 股息${divSuffix}，集體開市開始！`;
   }
 
   private getPortfolioValue(player: PlayerState): number {
@@ -636,7 +812,7 @@ export class GameRoom {
       return { ok: false, error: '現金不足以繳付保釋金' };
     }
 
-    this.applyCashDelta(active.id, -JAIL_BAIL, '保釋金', 10);
+    this.applyCashDelta(active.id, -JAIL_BAIL, '保釋金', JAIL_TILE_ID);
     active.inJail = false;
     active.jailTurns = 0;
     this.setToast(`${active.name} 繳付 ${formatHKD(JAIL_BAIL)} 保釋出獄，請擲骰！`, 'gold');
@@ -653,28 +829,34 @@ export class GameRoom {
     }
 
     this.clearAllTimers();
+    this.state.upgradedThisLanding = false;
 
-    const d1 = Math.floor(Math.random() * 6) + 1;
-    const d2 = Math.floor(Math.random() * 6) + 1;
-    const isDoubles = d1 === d2;
-    const total = d1 + d2;
-    this.state.lastDice = [d1, d2];
+    let roll =
+      this.state.forcedNextRoll && this.state.forcedNextRoll >= 1 && this.state.forcedNextRoll <= 6
+        ? this.state.forcedNextRoll
+        : Math.floor(Math.random() * 6) + 1;
+    this.state.forcedNextRoll = null;
+    if (active.maxNextRoll && active.maxNextRoll > 0) {
+      roll = Math.min(roll, active.maxNextRoll);
+      active.maxNextRoll = undefined;
+    }
+    this.state.lastDice = roll;
 
     if (active.inJail) {
-      if (isDoubles) {
+      if (roll === 6) {
         active.inJail = false;
         active.jailTurns = 0;
-        this.setToast(`${active.name} 擲出雙骰 (${d1}+${d2})，成功出獄！`, 'emerald');
+        this.setToast(`${active.name} 擲出 6 點，免費成功出獄！`, 'emerald');
       } else {
         active.jailTurns += 1;
         if (active.jailTurns >= 3) {
           active.inJail = false;
           active.jailTurns = 0;
-          this.applyCashDelta(active.id, -JAIL_BAIL, '監獄保釋金', 10);
+          this.applyCashDelta(active.id, -JAIL_BAIL, '監獄保釋金', JAIL_TILE_ID);
           this.setToast(`${active.name} 滿三回合自動繳付 ${formatHKD(JAIL_BAIL)} 出獄`, 'crimson');
           if (this.checkBankruptcy(active)) return { ok: true };
         } else {
-          this.setToast(`${active.name} 擲出 ${d1}+${d2}，未能出獄 (${active.jailTurns}/3)`, 'neutral');
+          this.setToast(`${active.name} 擲出 ${roll} 點，未能出獄 (${active.jailTurns}/3)（需擲出 6 點或保釋）`, 'neutral');
           this.state.phase = 'END_TURN';
           this.state.turnExpiresAt = null;
           this.broadcast();
@@ -684,82 +866,419 @@ export class GameRoom {
           return { ok: true };
         }
       }
-    } else {
-      if (isDoubles) {
-        this.state.consecutiveDoubles += 1;
-        if (this.state.consecutiveDoubles >= 3) {
-          this.state.consecutiveDoubles = 0;
-          this.sendToJail(active, `${active.name} 連續三次雙骰，直接送入赤柱監獄！`);
-          return { ok: true };
-        }
-      } else {
-        this.state.consecutiveDoubles = 0;
-      }
     }
 
-    const from = active.position;
-    const path: number[] = [];
-    let passedGo = false;
-    for (let step = 1; step <= total; step++) {
-      const nextPos = (from + step) % 40;
-      path.push(nextPos);
-      if (nextPos === 0 && step <= total) {
-        passedGo = true;
-      }
-    }
-    const to = path[path.length - 1];
+    // Bidirectional step through the 104-station MTR graph with terminus turnaround (exact 1..6 steps)
+    this.stepAlongGraph(
+      active,
+      roll,
+      roll,
+      [],
+      true,
+      active.lastTileId
+    );
+    return { ok: true };
+  }
 
-    active.position = to;
+  private pickSmartBranch(player: PlayerState, options: number[]): number {
+    const scored = options.map((optId) => {
+      const tile = getTileById(optId);
+      const prop = this.state.properties[optId];
+      let score = Math.random() * 12;
+      if (!prop && tile?.price && player.cash >= tile.price) score += 22;
+      if (prop && prop.ownerId !== player.id) score -= 25;
+      if (optId === START_TILE_ID) score += 18;
+      if (tile?.isExpressHub) score += 8;
+      return { optId, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0]?.optId ?? options[0];
+  }
+
+  private enterChoosingPath(
+    player: PlayerState,
+    fromTileId: number,
+    options: number[],
+    remainingSteps: number,
+    diceTotal: number
+  ): void {
+    this.clearAllTimers();
+    const hub = getTileById(fromTileId);
+    const pathOptions = options.map((optId) => {
+      const target = getTileById(optId);
+      const lineCode = resolveEdgeLineCode(fromTileId, optId);
+      const meta = MTR_LINE_META[lineCode];
+      return {
+        tileId: optId,
+        name: target?.name ?? `站 ${optId}`,
+        lineCode,
+        lineLabel: meta.label,
+        lineColor: meta.color,
+      };
+    });
+
+    this.state.phase = 'CHOOSING_PATH';
+    this.state.pendingPathChoice = {
+      fromTileId,
+      options,
+      pathOptions,
+      remainingSteps,
+      diceTotal,
+    };
+    this.setToast(
+      `${player.name} 抵達轉車站「${hub?.name ?? ''}」，請選擇前進路線（剩餘 ${remainingSteps} 步）`,
+      'gold'
+    );
+    this.armTurnTimer();
+    this.broadcast();
+    this.scheduleAutoActionIfNeeded();
+  }
+
+  private stepAlongGraph(
+    player: PlayerState,
+    stepsRemaining: number,
+    dice: number,
+    initialPath: number[],
+    isInitialRoll: boolean,
+    initialPrevTileId: number | null
+  ): void {
+    const from = player.position;
+    const path: number[] = [...initialPath];
+    let curr = path.length > 0 ? path[path.length - 1] : from;
+    let prev = path.length > 0 ? from : initialPrevTileId;
+    let remaining = stepsRemaining;
+    let branchOptions: number[] | null = null;
+
+    while (remaining > 0) {
+      const tile = getTileById(curr);
+      if (!tile || tile.neighbors.length === 0) break;
+
+      // Exclude the station we just arrived from; if at a Terminus, reverse direction cleanly
+      let candidates = tile.neighbors.filter((n) => n !== prev);
+      if (candidates.length === 0) {
+        candidates = [...tile.neighbors];
+      }
+
+      if (candidates.length >= 2) {
+        branchOptions = candidates;
+        break;
+      }
+
+      const nextId = candidates[0];
+      prev = curr;
+      curr = nextId;
+      path.push(curr);
+      remaining -= 1;
+    }
+
+    player.position = curr;
+    player.lastTileId = prev;
     this.state.phase = 'MOVING';
     this.state.turnExpiresAt = null;
+    this.state.pendingPathChoice = null;
     this.state.lastMove = {
       id: randomId('mv'),
-      playerId: active.id,
+      playerId: player.id,
       from,
-      to,
+      to: curr,
       path,
-      passedGo,
-      dice: [d1, d2],
-      isDoubles,
+      movePath: [from, ...path],
+      isInitialRoll,
+      passedGo: false,
+      dice,
       timestamp: Date.now(),
     };
 
-    if (passedGo) {
-      this.payGoSalaryAndDividends(active);
-    } else {
-      this.setToast(`${active.name} 擲出 ${d1} + ${d2} = ${total} 點`, 'neutral');
+    if (isInitialRoll) {
+      this.setToast(`${player.name} 擲出 ${dice} 點`, 'neutral');
     }
 
     this.broadcast();
 
-    const animMs = 950 + total * 185;
-    this.phaseTimer = setTimeout(() => {
-      this.resolveLanding(active, to, total);
-    }, animMs);
+    const baseDelay = isInitialRoll ? 720 : 80;
+    const animMs = baseDelay + path.length * 175 + 120;
 
+    if (branchOptions && remaining > 0) {
+      const opts = branchOptions;
+      const rem = remaining;
+      this.phaseTimer = setTimeout(() => {
+        this.enterChoosingPath(player, curr, opts, rem, dice);
+      }, animMs);
+    } else {
+      this.phaseTimer = setTimeout(() => {
+        this.resolveLanding(player, curr, dice);
+      }, animMs);
+    }
+  }
+
+  public choosePath(playerId: string, nextTileId: number): { ok: boolean; error?: string } {
+    const active = this.getActivePlayer();
+    if (!active || active.id !== playerId || this.state.phase !== 'CHOOSING_PATH' || !this.state.pendingPathChoice) {
+      return { ok: false, error: '目前無需選擇路線' };
+    }
+    const choice = this.state.pendingPathChoice;
+    if (!choice.options.includes(nextTileId)) {
+      return { ok: false, error: '無效的轉車路線' };
+    }
+
+    this.clearAllTimers();
+    this.state.pendingPathChoice = null;
+    const dice = this.state.lastDice ?? choice.diceTotal;
+    const nextName = getTileById(nextTileId)?.name ?? '';
+    this.setToast(`${active.name} 轉乘往「${nextName}」方向`, 'neutral');
+
+    this.stepAlongGraph(
+      active,
+      choice.remainingSteps - 1,
+      dice,
+      [nextTileId],
+      false,
+      active.position
+    );
     return { ok: true };
   }
 
+  private pushCardReveal(payload: Omit<CardRevealPayload, 'id' | 'timestamp'>): void {
+    const entry: CardRevealPayload = {
+      ...payload,
+      id: randomId('crd'),
+      timestamp: Date.now(),
+    };
+    this.state.recentCardReveals = [...this.state.recentCardReveals.slice(-7), entry];
+  }
+
+  private setLandingFeedback(payload: Omit<LandingFeedbackPayload, 'id' | 'timestamp'>): void {
+    this.state.lastLandingFeedback = {
+      ...payload,
+      id: randomId('lnd'),
+      timestamp: Date.now(),
+    };
+  }
+
+  private mapHkCardVisual(card: HKCard): {
+    iconKey: string;
+    effectLabel: string;
+    tone: 'positive' | 'negative' | 'special';
+  } {
+    const iconById: Record<string, string> = {
+      'ch-1': 'lottery',
+      'ch-2': 'voucher',
+      'ch-3': 'express',
+      'ch-4': 'dividend',
+      'ch-5': 'dividend',
+      'ch-6': 'hammer',
+      'ch-7': 'voucher',
+      'ch-8': 'dividend',
+      'ch-9': 'insider_tip',
+      'ch-10': 'express',
+      'ch-11': 'hub',
+      'fa-1': 'minibus',
+      'fa-2': 'ticket',
+      'fa-3': 'typhoon',
+      'fa-4': 'milktea',
+      'fa-5': 'hub',
+      'fa-6': 'jail',
+      'fa-7': 'ticket',
+      'fa-8': 'typhoon',
+      'fa-9': 'ticket',
+      'fa-10': 'ticket',
+      'fa-11': 'hammer',
+      'fa-12': 'voucher',
+      'fa-13': 'tax_waiver',
+      'fa-14': 'shield',
+      'fa-15': 'milktea',
+    };
+    const iconKey = iconById[card.id] ?? (card.deck === 'chance' ? 'lottery' : 'ticket');
+    if (card.customEffect) {
+      const labelMap: Record<string, { label: string; tone: 'positive' | 'negative' | 'special' }> = {
+        RENT_BONUS: { label: '物業收租紅利', tone: 'positive' },
+        HOUSE_BONUS: { label: '樓盤轉售佣金', tone: 'positive' },
+        VOUCHER_ALL: { label: '自己 +$800 / 他人 +$300', tone: 'positive' },
+        MTR_SHARES: { label: '獲贈 0066 ×2 股', tone: 'positive' },
+        BLUECHIP_UP: { label: '藍籌股 +8%', tone: 'positive' },
+        EXTRA_ROLL: { label: '再擲一次', tone: 'special' },
+        JUMP_UNOWNED: { label: '飛往最近無主站', tone: 'special' },
+        SLOW_NEXT_ROLL: { label: '下次限擲 1–3 點', tone: 'negative' },
+        TYPHOON_ALL_DOWN: { label: '全線港股 -5%', tone: 'negative' },
+        PENNY_DOWN: { label: '8888 暴跌 -12%', tone: 'negative' },
+        TECH_DOWN: { label: '0700 回吐 -8%', tone: 'negative' },
+        WINDOW_INSPECT: { label: '每級洋房 -$200', tone: 'negative' },
+        LEAK_PAY_ALL: { label: '每人賠償 -$200', tone: 'negative' },
+        STAMP_DUTY: { label: '現金 10% 印花稅', tone: 'negative' },
+        CHARITY_LOWEST: { label: '捐贈最低現金玩家 $400', tone: 'negative' },
+      };
+      const meta = labelMap[card.customEffect];
+      return {
+        iconKey,
+        effectLabel: meta?.label ?? '特別事件',
+        tone: meta?.tone ?? 'special',
+      };
+    }
+    if (card.cashDelta !== undefined) {
+      return {
+        iconKey,
+        effectLabel: card.cashDelta >= 0 ? `+${formatHKD(card.cashDelta)}` : formatHKD(card.cashDelta),
+        tone: card.cashDelta >= 0 ? 'positive' : 'negative',
+      };
+    }
+    if (card.goToJail) {
+      return { iconKey, effectLabel: '前往 赤柱監獄', tone: 'negative' };
+    }
+    if (card.moveTo !== undefined) {
+      const destName = getTileById(card.moveTo)?.name ?? '指定車站';
+      return { iconKey, effectLabel: `直達 ${destName}`, tone: 'special' };
+    }
+    return { iconKey, effectLabel: '特別事件', tone: 'special' };
+  }
+
+  private mapSkillVisual(type: SpecialItemType): { iconKey: string; effectLabel: string } {
+    switch (type) {
+      case 'RENT_SHIELD':
+        return { iconKey: 'shield', effectLabel: '豁免 1 次全額租金' };
+      case 'FREE_BUILD':
+        return { iconKey: 'hammer', effectLabel: '免費升級 1 級物業' };
+      case 'TAX_WAIVER':
+        return { iconKey: 'tax_waiver', effectLabel: '豁免 1 次庫房稅項' };
+      case 'INSIDER_TIP':
+        return { iconKey: 'insider_tip', effectLabel: '鎖定下個交易日急升股' };
+    }
+  }
+
   private resolveLanding(player: PlayerState, tileId: number, diceTotal: number): void {
-    const tile = BOARD_TILES[tileId];
+    const tile = getTileById(tileId);
     if (!tile) return;
+    const lineColor = MTR_LINE_META[tile.line]?.color ?? '#D4AF37';
 
     if (tile.type === 'go' || tile.type === 'jail' || tile.type === 'freeParking') {
       if (tile.type === 'freeParking') {
+        this.setLandingFeedback({
+          playerId: player.id,
+          playerName: player.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          kind: 'safe',
+          summary: '免費泊車休息',
+        });
         this.setToast(`${player.name} 抵達維多利亞公園，免費泊車休息`, 'neutral');
+      } else if (tile.type === 'jail') {
+        this.setLandingFeedback({
+          playerId: player.id,
+          playerName: player.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          kind: 'safe',
+          summary: '路過赤柱探監',
+        });
       }
       this.finishOrRepeatTurn(player);
       return;
     }
 
     if (tile.type === 'goToJail') {
+      this.setLandingFeedback({
+        playerId: player.id,
+        playerName: player.name,
+        tileId: tile.id,
+        tileName: tile.name,
+        lineColor,
+        kind: 'jail',
+        summary: '即時移送赤柱監獄',
+      });
       this.sendToJail(player, `${player.name} 誤闖禁區，即時收押赤柱監獄！`);
+      return;
+    }
+
+    if (tile.type === 'dividend_boost') {
+      const portfolioVal = this.getPortfolioValue(player);
+      const payout = Math.max(200, Math.min(1200, Math.round(portfolioVal * 0.02)));
+      this.applyCashDelta(player.id, payout, `股息快閃 (${tile.name})`, tile.id);
+      this.setLandingFeedback({
+        playerId: player.id,
+        playerName: player.name,
+        tileId: tile.id,
+        tileName: tile.name,
+        lineColor,
+        amount: payout,
+        kind: 'bonus',
+        summary: '股息快閃派息',
+      });
+      this.setToast(`${player.name} 抵達股息快閃站「${tile.name}」，獲派特別股息 +${formatHKD(payout)}！`, 'emerald');
+      this.finishOrRepeatTurn(player);
+      return;
+    }
+
+    if (tile.type === 'mini_auction') {
+      const unowned = BOARD_TILES.filter(
+        (t) => t.type === 'property' && !this.state.properties[t.id]
+      );
+      if (unowned.length === 0) {
+        this.applyCashDelta(player.id, 400, `迷你拍賣津貼 (${tile.name})`, tile.id);
+        this.setLandingFeedback({
+          playerId: player.id,
+          playerName: player.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          amount: 400,
+          kind: 'bonus',
+          summary: '全場售罄改派津貼',
+        });
+        this.setToast(`${player.name} 抵達迷你拍賣站「${tile.name}」，全場物業已售罄，改發 +$400！`, 'emerald');
+        this.finishOrRepeatTurn(player);
+        return;
+      }
+      const pick = unowned[Math.floor(Math.random() * unowned.length)];
+      this.startAuction(pick.id);
+      return;
+    }
+
+    if (tile.type === 'supply_choice') {
+      this.state.phase = 'ACTION_REQUIRED';
+      this.state.pendingAction = {
+        type: 'SUPPLY_CHOICE',
+        tileId: tile.id,
+        price: 400,
+      };
+      this.setToast(`${player.name} 抵達休憩補給站「${tile.name}」，可選擇領取 $400 或抽 1 張機會卡`, 'gold');
+      this.armTurnTimer();
+      this.broadcast();
+      this.scheduleAutoActionIfNeeded();
       return;
     }
 
     if (tile.type === 'tax') {
       const tax = tile.taxAmount ?? 1000;
+      const waiverCount = player.inventory.filter((it) => it.type === 'TAX_WAIVER').length;
+      if (waiverCount > 0) {
+        this.state.phase = 'ACTION_REQUIRED';
+        this.state.pendingAction = {
+          type: 'TAX_WAIVER_CHOICE',
+          tileId: tile.id,
+          price: tax,
+          voucherCount: waiverCount,
+        };
+        this.setToast(
+          `${player.name} 抵達 ${tile.name}（須繳 ${formatHKD(tax)}），可選擇是否使用「差餉豁免書」`,
+          'gold'
+        );
+        this.armTurnTimer();
+        this.broadcast();
+        this.scheduleAutoActionIfNeeded();
+        return;
+      }
       this.applyCashDelta(player.id, -tax, tile.name, tile.id);
+      this.setLandingFeedback({
+        playerId: player.id,
+        playerName: player.name,
+        tileId: tile.id,
+        tileName: tile.name,
+        lineColor,
+        amount: -tax,
+        kind: 'tax',
+        summary: '繳納庫房稅項',
+      });
       this.setToast(`${player.name} 繳交 ${tile.name} ${formatHKD(tax)}`, 'crimson');
       if (this.checkBankruptcy(player)) return;
       this.finishOrRepeatTurn(player);
@@ -767,14 +1286,103 @@ export class GameRoom {
     }
 
     if (tile.type === 'chance' || tile.type === 'fate') {
+      // Unified Chance deck includes 4 rare cards at balanced lower probabilities (total 30%)
+      if (tile.type === 'chance') {
+        const roll = Math.random();
+        let acc = 0;
+        let rarePicked: SpecialItemType | null = null;
+        for (const key of ['INSIDER_TIP', 'RENT_SHIELD', 'FREE_BUILD', 'TAX_WAIVER'] as SpecialItemType[]) {
+          acc += CHANCE_RARE_WEIGHTS[key];
+          if (roll < acc) {
+            rarePicked = key;
+            break;
+          }
+        }
+        if (rarePicked) {
+          const def = SPECIAL_ITEMS[rarePicked];
+          const vis = this.mapSkillVisual(rarePicked);
+          if (rarePicked === 'INSIDER_TIP') {
+            const target = getNextTradingDayTarget(this.state.dayNumber, this.state.dayOfWeek);
+            const chosenStock = HK_STOCKS[Math.floor(Math.random() * HK_STOCKS.length)];
+            this.pendingSurgeStockCode = chosenStock.code;
+            this.pendingSurgeTargetDay = target.targetDay;
+            player.insiderTip = {
+              stockCode: chosenStock.code,
+              stockName: chosenStock.name,
+              targetDay: target.targetDay,
+            };
+            this.pushCardReveal({
+              recipientId: player.id,
+              recipientName: player.name,
+              recipientColor: player.color,
+              category: 'CHANCE',
+              title: def.name,
+              description: `機密消息指 ${target.label} ${chosenStock.code} ${chosenStock.name} 將大幅抽升！`,
+              effectLabel: `鎖定 ${target.label} ${chosenStock.code}`,
+              tone: 'special',
+              iconKey: vis.iconKey,
+              savedToHand: false,
+              sourceLabel: '機會格 · 稀有',
+              requiresConfirm: false,
+            });
+            this.setToast(
+              `${player.name} 於機會格抽中稀有「內幕貼士」！（鎖定 ${target.label} 焦點股）`,
+              'gold'
+            );
+          } else {
+            player.inventory.push({
+              id: randomId('item'),
+              type: def.type,
+              name: def.name,
+              description: def.description,
+            });
+            this.pushCardReveal({
+              recipientId: player.id,
+              recipientName: player.name,
+              recipientColor: player.color,
+              category: 'CHANCE',
+              title: def.name,
+              description: def.description,
+              effectLabel: vis.effectLabel,
+              tone: 'special',
+              iconKey: vis.iconKey,
+              savedToHand: true,
+              sourceLabel: '機會格 · 稀有',
+              requiresConfirm: false,
+            });
+            this.setToast(
+              `${player.name} 於機會格抽中稀有「${def.name}」並已收入卡袋！`,
+              'gold'
+            );
+          }
+          this.finishOrRepeatTurn(player);
+          return;
+        }
+      }
+
       const pool = HK_CARDS.filter((c) => c.deck === tile.type);
       const card = pool[Math.floor(Math.random() * pool.length)];
+      const vis = this.mapHkCardVisual(card);
       this.state.phase = 'ACTION_REQUIRED';
       this.state.pendingAction = {
         type: 'CARD_REVEAL',
         tileId: tile.id,
         card,
       };
+      this.pushCardReveal({
+        recipientId: player.id,
+        recipientName: player.name,
+        recipientColor: player.color,
+        category: tile.type === 'chance' ? 'CHANCE' : 'FATE',
+        title: card.title,
+        description: card.description,
+        effectLabel: vis.effectLabel,
+        tone: vis.tone,
+        iconKey: vis.iconKey,
+        savedToHand: false,
+        sourceLabel: tile.type === 'chance' ? '機會格' : '命運格',
+        requiresConfirm: true,
+      });
       this.setToast(`${player.name} 抽取${tile.type === 'chance' ? '機會' : '命運'}卡：${card.title}`, 'gold');
       this.armTurnTimer();
       this.broadcast();
@@ -799,6 +1407,32 @@ export class GameRoom {
     }
 
     if (existingProp.ownerId === player.id) {
+      if (
+        !existingProp.mortgaged &&
+        tile.type === 'property' &&
+        tile.houseCost &&
+        existingProp.houses < 5 &&
+        !this.state.upgradedThisLanding
+      ) {
+        const freeBuildCount = player.inventory.filter((it) => it.type === 'FREE_BUILD').length;
+        this.state.phase = 'ACTION_REQUIRED';
+        this.state.pendingAction = {
+          type: 'BUILD_OR_END',
+          tileId: tile.id,
+          price: tile.houseCost,
+          canAfford: player.cash >= tile.houseCost,
+          hasFreeBuildVoucher: freeBuildCount > 0,
+          voucherCount: freeBuildCount,
+        };
+        this.setToast(
+          `${player.name} 返到自己物業 ${tile.name}，可選擇加建升級（${formatHKD(tile.houseCost)}）`,
+          'gold'
+        );
+        this.armTurnTimer();
+        this.broadcast();
+        this.scheduleAutoActionIfNeeded();
+        return;
+      }
       this.setToast(`${player.name} 返到自己物業 ${tile.name}`, 'neutral');
       this.finishOrRepeatTurn(player);
       return;
@@ -817,8 +1451,41 @@ export class GameRoom {
     }
 
     const rent = this.calculateRent(tile.id, diceTotal);
+    const shieldCount = player.inventory.filter((it) => it.type === 'RENT_SHIELD').length;
+    if (shieldCount > 0 && rent > 0) {
+      this.state.phase = 'ACTION_REQUIRED';
+      this.state.pendingAction = {
+        type: 'RENT_SHIELD_CHOICE',
+        tileId: tile.id,
+        price: rent,
+        ownerId: owner.id,
+        ownerName: owner.name,
+        voucherCount: shieldCount,
+      };
+      this.setToast(
+        `${player.name} 抵達 ${owner.name} 的 ${tile.name}（租金 ${formatHKD(rent)}），可選擇是否使用「免租金牌」`,
+        'gold'
+      );
+      this.armTurnTimer();
+      this.broadcast();
+      this.scheduleAutoActionIfNeeded();
+      return;
+    }
+
     this.applyCashDelta(player.id, -rent, `租金 (${tile.name})`, tile.id);
     this.applyCashDelta(owner.id, rent, `收租 (${tile.name})`, tile.id);
+    this.setLandingFeedback({
+      playerId: player.id,
+      playerName: player.name,
+      tileId: tile.id,
+      tileName: tile.name,
+      lineColor,
+      ownerId: owner.id,
+      ownerName: owner.name,
+      amount: -rent,
+      kind: 'rent',
+      summary: '繳付租金',
+    });
     this.setToast(`${player.name} 向 ${owner.name} 繳付 ${tile.name} 租金 ${formatHKD(rent)}`, 'crimson');
 
     if (this.checkBankruptcy(player)) return;
@@ -834,7 +1501,8 @@ export class GameRoom {
     if (!action || action.type !== 'BUY_PROPERTY' || action.tileId === undefined) {
       return { ok: false, error: '沒有可購買的物業' };
     }
-    const tile = BOARD_TILES[action.tileId];
+    const tile = getTileById(action.tileId);
+    if (!tile) return { ok: false, error: '找不到該物業' };
     const price = tile.price ?? 0;
     if (active.cash < price) {
       return { ok: false, error: '現金不足' };
@@ -849,7 +1517,14 @@ export class GameRoom {
       mortgaged: false,
     };
     this.state.pendingAction = null;
-    this.setToast(`${active.name} 以 ${formatHKD(price)} 購入 ${tile.name}！`, 'emerald');
+    if (tile.colorGroup && this.ownsColorGroup(active.id, tile.colorGroup)) {
+      this.setToast(
+        `${active.name} 集齊「${COLOR_GROUP_NAMES[tile.colorGroup]}」！同組基礎租金加倍生效！`,
+        'gold'
+      );
+    } else {
+      this.setToast(`${active.name} 以 ${formatHKD(price)} 購入 ${tile.name}！`, 'emerald');
+    }
     this.finishOrRepeatTurn(active);
     return { ok: true };
   }
@@ -857,15 +1532,24 @@ export class GameRoom {
   public skipProperty(playerId: string): { ok: boolean; error?: string } {
     const active = this.getActivePlayer();
     if (!active || active.id !== playerId || this.state.phase !== 'ACTION_REQUIRED') {
-      return { ok: false, error: '目前無法交由拍賣' };
+      return { ok: false, error: '目前無法放棄購買' };
     }
     const action = this.state.pendingAction;
     if (!action || action.type !== 'BUY_PROPERTY' || action.tileId === undefined) {
       return { ok: false, error: '無效操作' };
     }
 
-    // Phase 2: Declining a property triggers Live Property Auction!
-    this.startAuction(action.tileId);
+    const tile = getTileById(action.tileId);
+    this.clearAllTimers();
+    this.state.pendingAction = null;
+
+    // Queue declined property into Saturday's auction priority pool without triggering an immediate auction
+    if (!this.state.properties[action.tileId] && !this.saturdayAuctionPool.includes(action.tileId)) {
+      this.saturdayAuctionPool.push(action.tileId);
+    }
+
+    this.setToast(`${active.name} 放棄購買 ${tile?.name ?? '物業'}`, 'neutral');
+    this.finishOrRepeatTurn(active);
     return { ok: true };
   }
 
@@ -875,16 +1559,20 @@ export class GameRoom {
 
   private startAuction(tileId: number): void {
     this.clearAllTimers();
-    const tile = BOARD_TILES[tileId];
+    const tile = getTileById(tileId);
+    if (!tile) return;
     const price = tile?.price ?? 1000;
     const startingBid = Math.max(100, Math.floor((price * 0.5) / 100) * 100);
+    const item: AuctionItem = { kind: 'property', tileId };
 
     this.state.pendingAction = null;
     this.state.phase = 'AUCTION';
     this.state.turnExpiresAt = null;
     this.state.auction = {
       id: randomId('auc'),
+      item,
       tileId,
+      isScheduledSaturday: false,
       startingBid,
       currentBid: startingBid,
       highestBidderId: null,
@@ -895,6 +1583,189 @@ export class GameRoom {
     };
 
     this.setToast(`${tile.name} 進入拍賣廳！起拍價 ${formatHKD(startingBid)}`, 'gold');
+    this.armAuctionTimer();
+    this.broadcast();
+    this.scheduleBotAuctionDecisions();
+  }
+
+  private pickAntiqueClues(): AntiqueClue[] {
+    const pool = [...ANTIQUE_CLUES];
+    const count = Math.random() < 0.5 ? 1 : 2;
+    const picked: AntiqueClue[] = [];
+    while (picked.length < count && pool.length > 0) {
+      const idx = Math.floor(Math.random() * pool.length);
+      picked.push(pool.splice(idx, 1)[0]);
+    }
+    return picked;
+  }
+
+  private rollAntiqueTier(clues: AntiqueClue[], forceTier?: AntiqueTier | 'RANDOM'): AntiqueTier {
+    if (forceTier && forceTier !== 'RANDOM' && forceTier in ANTIQUE_TIER_CONFIG) {
+      return forceTier;
+    }
+    const posCount = clues.filter((c) => c.sentiment === 'positive').length;
+    const riskyCount = clues.filter((c) => c.sentiment === 'risky').length;
+    const weights: Record<AntiqueTier, number> = {
+      FAKE: Math.max(5, ANTIQUE_TIER_CONFIG.FAKE.baseWeight + riskyCount * 8 - posCount * 6),
+      COMMON: Math.max(10, ANTIQUE_TIER_CONFIG.COMMON.baseWeight + riskyCount * 4 - posCount * 3),
+      GENUINE: Math.max(10, ANTIQUE_TIER_CONFIG.GENUINE.baseWeight + posCount * 6 - riskyCount * 5),
+      TREASURE: Math.max(4, ANTIQUE_TIER_CONFIG.TREASURE.baseWeight + posCount * 4 - riskyCount * 3),
+    };
+    const total = weights.FAKE + weights.COMMON + weights.GENUINE + weights.TREASURE;
+    let roll = Math.random() * total;
+    for (const tier of ['FAKE', 'COMMON', 'GENUINE', 'TREASURE'] as AntiqueTier[]) {
+      roll -= weights[tier];
+      if (roll <= 0) return tier;
+    }
+    return 'COMMON';
+  }
+
+  private pushAntiqueReveal(payload: Omit<AntiqueRevealPayload, 'id' | 'timestamp'>): void {
+    const entry: AntiqueRevealPayload = {
+      ...payload,
+      id: randomId('antrev'),
+      timestamp: Date.now(),
+    };
+    this.state.recentAntiqueReveals = [...this.state.recentAntiqueReveals.slice(-9), entry];
+  }
+
+  public startAntiqueAuction(
+    antiqueId?: string,
+    forceTier?: AntiqueTier | 'RANDOM',
+    isScheduledSaturday = false
+  ): { ok: boolean; name?: string; error?: string } {
+    const def =
+      (antiqueId ? ANTIQUE_LOTS.find((a) => a.id === antiqueId) : undefined) ??
+      ANTIQUE_LOTS[Math.floor(Math.random() * ANTIQUE_LOTS.length)];
+    if (!def) {
+      return { ok: false, error: '找不到指定古董拍品' };
+    }
+
+    this.clearAllTimers();
+    const clues = this.pickAntiqueClues();
+    const tier = this.rollAntiqueTier(clues, forceTier);
+    const tierCfg = ANTIQUE_TIER_CONFIG[tier];
+    const midpoint = (def.baseEstimateMin + def.baseEstimateMax) / 2;
+    const mult = tierCfg.minMultiplier + Math.random() * (tierCfg.maxMultiplier - tierCfg.minMultiplier);
+    const trueValue = Math.max(100, Math.round((midpoint * mult) / 50) * 50);
+    const notePool = ANTIQUE_APPRAISER_NOTES[tier];
+    const appraiserNote = notePool[Math.floor(Math.random() * notePool.length)];
+
+    const auctionId = randomId('auc');
+    // Store hidden true value strictly server-side — NEVER inside RoomState
+    this.pendingAntiqueSecret = {
+      auctionId,
+      tier,
+      trueValue,
+      appraiserNote,
+    };
+
+    const item: AuctionItem = {
+      kind: 'antique',
+      antiqueId: def.id,
+      name: def.name,
+      eraLabel: def.eraLabel,
+      iconKey: def.iconKey,
+      description: def.description,
+      estimateMin: def.baseEstimateMin,
+      estimateMax: def.baseEstimateMax,
+      clues,
+    };
+
+    this.state.pendingAction = null;
+    this.state.phase = 'AUCTION';
+    this.state.turnExpiresAt = null;
+    this.state.auction = {
+      id: auctionId,
+      item,
+      isScheduledSaturday,
+      startingBid: def.startingBid,
+      currentBid: def.startingBid,
+      highestBidderId: null,
+      foldedPlayerIds: [],
+      expiresAt: Date.now() + AUCTION_DURATION_MS,
+      durationMs: AUCTION_DURATION_MS,
+      bids: [],
+    };
+
+    const prefix = isScheduledSaturday
+      ? `第 ${this.state.weekNumber} 週 · 星期六 — 古董專場開拍！`
+      : '[QA] 古董專場開拍！';
+    this.setToast(
+      `${prefix}${def.name}（估價 ${formatHKD(def.baseEstimateMin)}–${formatHKD(def.baseEstimateMax)}，起拍 ${formatHKD(def.startingBid)}）`,
+      'gold'
+    );
+    this.armAuctionTimer();
+    this.broadcast();
+    this.scheduleBotAuctionDecisions();
+    return { ok: true, name: def.name };
+  }
+
+  private startScheduledSaturdayAuction(): void {
+    this.clearAllTimers();
+    // Prune already-owned tiles from Saturday priority pool
+    this.saturdayAuctionPool = this.saturdayAuctionPool.filter((id) => !this.state.properties[id]);
+    const unownedTiles = BOARD_TILES.filter(
+      (t) => (t.type === 'property' || t.type === 'mtr' || t.type === 'utility') && !this.state.properties[t.id]
+    );
+
+    // 50% antique blind-appraisal auction, or guaranteed antique if all properties are owned
+    if (unownedTiles.length === 0 || Math.random() < 0.5) {
+      this.startAntiqueAuction(undefined, 'RANDOM', true);
+      return;
+    }
+
+    const pickProperty = Math.random() < 0.5;
+    let item: AuctionItem;
+    let startingBid: number;
+    let lotTitle: string;
+    let tileId: number | undefined;
+
+    if (pickProperty) {
+      const priorityTileId = this.saturdayAuctionPool.shift();
+      const tile =
+        (priorityTileId !== undefined ? getTileById(priorityTileId) : undefined) ??
+        unownedTiles[Math.floor(Math.random() * unownedTiles.length)];
+      tileId = tile.id;
+      item = { kind: 'property', tileId: tile.id };
+      startingBid = Math.max(100, Math.floor(((tile.price ?? 1000) * 0.4) / 100) * 100);
+      lotTitle = `官地特價拍賣：${tile.name}`;
+    } else {
+      const itemTypes: SpecialItemType[] = ['RENT_SHIELD', 'FREE_BUILD', 'TAX_WAIVER', 'INSIDER_TIP'];
+      const chosenType = itemTypes[Math.floor(Math.random() * itemTypes.length)];
+      const def = SPECIAL_ITEMS[chosenType];
+      item = {
+        kind: 'special',
+        itemType: def.type,
+        name: def.name,
+        description: def.description,
+      };
+      startingBid = def.baseBid;
+      lotTitle = `稀世珍品：${def.name}`;
+    }
+
+    this.pendingAntiqueSecret = null;
+    this.state.pendingAction = null;
+    this.state.phase = 'AUCTION';
+    this.state.turnExpiresAt = null;
+    this.state.auction = {
+      id: randomId('auc'),
+      item,
+      tileId,
+      isScheduledSaturday: true,
+      startingBid,
+      currentBid: startingBid,
+      highestBidderId: null,
+      foldedPlayerIds: [],
+      expiresAt: Date.now() + AUCTION_DURATION_MS,
+      durationMs: AUCTION_DURATION_MS,
+      bids: [],
+    };
+
+    this.setToast(
+      `第 ${this.state.weekNumber} 週 · 星期六 — 香港週六拍賣會開拍！${lotTitle}（起拍 ${formatHKD(startingBid)}）`,
+      'gold'
+    );
     this.armAuctionTimer();
     this.broadcast();
     this.scheduleBotAuctionDecisions();
@@ -992,8 +1863,22 @@ export class GameRoom {
     if (this.state.phase !== 'AUCTION' || !this.state.auction) return;
 
     const auction = this.state.auction;
-    const tile = BOARD_TILES[auction.tileId];
-    const marketValue = tile?.price ?? 1000;
+    let marketValue = 1000;
+    if (auction.item.kind === 'property') {
+      marketValue = getTileById(auction.item.tileId)?.price ?? 1000;
+    } else if (auction.item.kind === 'antique') {
+      // AI evaluates STRICTLY from public estimate range & clue sentiment (never peeks at pendingAntiqueSecret)
+      const midpoint = (auction.item.estimateMin + auction.item.estimateMax) / 2;
+      const clueBias = auction.item.clues.reduce((acc, c) => {
+        if (c.sentiment === 'positive') return acc + 0.1;
+        if (c.sentiment === 'risky') return acc - 0.15;
+        return acc;
+      }, 0);
+      const riskFactor = 0.75 + Math.random() * 0.25;
+      marketValue = Math.round(midpoint * Math.max(0.45, riskFactor + clueBias));
+    } else {
+      marketValue = Math.round(auction.startingBid * 1.6);
+    }
 
     const eligibleAutoPlayers = this.state.players.filter(
       (p) =>
@@ -1034,41 +1919,165 @@ export class GameRoom {
     }
 
     const auction = this.state.auction;
-    const tile = BOARD_TILES[auction.tileId];
+    const isScheduledSaturday = Boolean(auction.isScheduledSaturday);
+    const lotName =
+      auction.item.kind === 'property'
+        ? getTileById(auction.item.tileId)?.name ?? '物業'
+        : auction.item.name;
     const winner = auction.highestBidderId
       ? this.state.players.find((p) => p.id === auction.highestBidderId)
       : null;
 
     if (winner && winner.cash >= auction.currentBid) {
-      this.applyCashDelta(winner.id, -auction.currentBid, `投得 ${tile.name}`, tile.id);
-      this.state.properties[tile.id] = {
-        tileId: tile.id,
-        ownerId: winner.id,
-        houses: 0,
-        mortgaged: false,
-      };
-      this.state.lastAuctionOutcome = {
-        id: randomId('auco'),
-        tileId: tile.id,
-        winnerId: winner.id,
-        winnerName: winner.name,
-        finalPrice: auction.currentBid,
-        timestamp: Date.now(),
-      };
-      this.setToast(`${winner.name} 以 ${formatHKD(auction.currentBid)} 投得 ${tile.name}`, 'gold');
+      if (auction.item.kind === 'antique') {
+        const secret =
+          this.pendingAntiqueSecret && this.pendingAntiqueSecret.auctionId === auction.id
+            ? this.pendingAntiqueSecret
+            : null;
+        this.pendingAntiqueSecret = null;
+        const trueValue = secret?.trueValue ?? Math.round((auction.item.estimateMin + auction.item.estimateMax) / 2);
+        const tier: AntiqueTier = secret?.tier ?? 'COMMON';
+        const appraiserNote = secret?.appraiserNote ?? '專家完成鑑定。';
+        const netProfit = trueValue - auction.currentBid;
+
+        this.applyCashDelta(winner.id, -auction.currentBid, `投得古董「${lotName}」`, auction.tileId);
+        this.applyCashDelta(winner.id, trueValue, `古董鑑定估值（${ANTIQUE_TIER_LABELS[tier]}）`, auction.tileId);
+
+        this.pushAntiqueReveal({
+          auctionId: auction.id,
+          antiqueId: auction.item.antiqueId,
+          name: auction.item.name,
+          eraLabel: auction.item.eraLabel,
+          iconKey: auction.item.iconKey,
+          tier,
+          tierLabel: ANTIQUE_TIER_LABELS[tier],
+          estimateMin: auction.item.estimateMin,
+          estimateMax: auction.item.estimateMax,
+          clues: auction.item.clues,
+          winnerId: winner.id,
+          winnerName: winner.name,
+          winnerColor: winner.color,
+          hammerPrice: auction.currentBid,
+          trueValue,
+          netProfit,
+          unsold: false,
+          appraiserNote,
+        });
+
+        this.state.lastAuctionOutcome = {
+          id: randomId('auco'),
+          item: auction.item,
+          tileId: auction.tileId,
+          winnerId: winner.id,
+          winnerName: winner.name,
+          finalPrice: auction.currentBid,
+          timestamp: Date.now(),
+        };
+        const profitStr = netProfit >= 0 ? `賺 ${formatHKD(netProfit)}` : `蝕 ${formatHKD(Math.abs(netProfit))}`;
+        this.setToast(
+          `${winner.name} 以 ${formatHKD(auction.currentBid)} 投得「${lotName}」→ 鑑定為「${ANTIQUE_TIER_LABELS[tier]}」（估值 ${formatHKD(trueValue)}，${profitStr}）`,
+          netProfit >= 0 ? 'gold' : 'crimson'
+        );
+      } else {
+        this.applyCashDelta(winner.id, -auction.currentBid, `投得 ${lotName}`, auction.tileId);
+        if (auction.item.kind === 'property') {
+          this.state.properties[auction.item.tileId] = {
+            tileId: auction.item.tileId,
+            ownerId: winner.id,
+            houses: 0,
+            mortgaged: false,
+          };
+        } else {
+          const vis = this.mapSkillVisual(auction.item.itemType);
+          winner.inventory.push({
+            id: randomId('item'),
+            type: auction.item.itemType,
+            name: auction.item.name,
+            description: auction.item.description,
+          });
+          this.pushCardReveal({
+            recipientId: winner.id,
+            recipientName: winner.name,
+            recipientColor: winner.color,
+            category: 'SKILL',
+            title: auction.item.name,
+            description: auction.item.description,
+            effectLabel: vis.effectLabel,
+            tone: 'special',
+            iconKey: vis.iconKey,
+            savedToHand: true,
+            sourceLabel: '週六拍賣',
+            requiresConfirm: false,
+          });
+        }
+        this.state.lastAuctionOutcome = {
+          id: randomId('auco'),
+          item: auction.item,
+          tileId: auction.tileId,
+          winnerId: winner.id,
+          winnerName: winner.name,
+          finalPrice: auction.currentBid,
+          timestamp: Date.now(),
+        };
+        const wonTile =
+          auction.item.kind === 'property' ? getTileById(auction.item.tileId) : undefined;
+        if (wonTile?.colorGroup && this.ownsColorGroup(winner.id, wonTile.colorGroup)) {
+          this.setToast(
+            `${winner.name} 投得「${lotName}」並集齊「${COLOR_GROUP_NAMES[wonTile.colorGroup]}」！同組基礎租金加倍生效！`,
+            'gold'
+          );
+        } else {
+          this.setToast(`${winner.name} 以 ${formatHKD(auction.currentBid)} 投得「${lotName}」`, 'gold');
+        }
+      }
     } else {
+      if (auction.item.kind === 'antique') {
+        const secret =
+          this.pendingAntiqueSecret && this.pendingAntiqueSecret.auctionId === auction.id
+            ? this.pendingAntiqueSecret
+            : null;
+        this.pendingAntiqueSecret = null;
+        const trueValue = secret?.trueValue ?? Math.round((auction.item.estimateMin + auction.item.estimateMax) / 2);
+        const tier: AntiqueTier = secret?.tier ?? 'COMMON';
+        const appraiserNote = secret?.appraiserNote ?? '拍品無人競投流拍。';
+        this.pushAntiqueReveal({
+          auctionId: auction.id,
+          antiqueId: auction.item.antiqueId,
+          name: auction.item.name,
+          eraLabel: auction.item.eraLabel,
+          iconKey: auction.item.iconKey,
+          tier,
+          tierLabel: ANTIQUE_TIER_LABELS[tier],
+          estimateMin: auction.item.estimateMin,
+          estimateMax: auction.item.estimateMax,
+          clues: auction.item.clues,
+          winnerId: null,
+          winnerName: null,
+          hammerPrice: 0,
+          trueValue,
+          netProfit: 0,
+          unsold: true,
+          appraiserNote,
+        });
+      }
       this.state.lastAuctionOutcome = {
         id: randomId('auco'),
-        tileId: tile.id,
+        item: auction.item,
+        tileId: auction.tileId,
         winnerId: null,
         winnerName: null,
         finalPrice: 0,
         timestamp: Date.now(),
       };
-      this.setToast(`${tile.name} 無人出價流拍，歸還官地`, 'neutral');
+      this.setToast(`「${lotName}」無人出價流拍`, 'neutral');
     }
 
     this.state.auction = null;
+    if (isScheduledSaturday) {
+      // Resume Saturday's first player's normal roll right after the Saturday auction
+      this.enterWaitingRoll();
+      return;
+    }
     const activeTurnPlayer = this.getActivePlayer();
     if (activeTurnPlayer) {
       this.finishOrRepeatTurn(activeTurnPlayer);
@@ -1078,49 +2087,211 @@ export class GameRoom {
   }
 
   // =========================================================================
-  // PHASE 2 MODULE 2: HK STOCK MARKET (港股市場)
+  // PHASE 2 MODULE 2: MONDAY COLLECTIVE HK STOCK MARKET (港股集體開市)
   // =========================================================================
 
-  public buyStock(playerId: string, code: string, shares: number): { ok: boolean; error?: string } {
+  private startMarketSession(customToast?: string): void {
+    this.clearAllTimers();
+    this.marketAiSettled = false;
+    this.state.phase = 'MARKET_SESSION';
+    this.state.turnExpiresAt = null; // Pause 30s dice timer during collective market open
+    this.state.pendingAction = null;
+    this.state.pendingPathChoice = null;
+    this.state.marketSession = {
+      active: true,
+      durationMs: MARKET_SESSION_DURATION_MS,
+      endsAt: Date.now() + MARKET_SESSION_DURATION_MS,
+      readyPlayerIds: [],
+    };
+
+    this.setToast(
+      customToast ??
+        `W${this.state.weekNumber} 週一開市 · ${Math.round(
+          MARKET_SESSION_DURATION_MS / 1000
+        )} 秒）`,
+      'gold'
+    );
+    this.broadcast();
+
+    this.marketSessionTimer = setTimeout(() => {
+      this.closeMarketSession('timeout');
+    }, MARKET_SESSION_DURATION_MS);
+
+    // If no connected non-autoPlay humans exist, settle immediately
+    this.checkMarketSessionReady();
+  }
+
+  public toggleMarketReady(playerId: string): { ok: boolean; error?: string } {
+    if (this.state.phase !== 'MARKET_SESSION' || !this.state.marketSession?.active) {
+      return { ok: false, error: '目前並非星期一集體開市時段' };
+    }
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt && !p.isBot);
+    if (!player) return { ok: false, error: '玩家無效' };
+
+    const readyList = this.state.marketSession.readyPlayerIds;
+    const idx = readyList.indexOf(playerId);
+    if (idx === -1) {
+      readyList.push(playerId);
+    } else {
+      readyList.splice(idx, 1);
+    }
+
+    this.broadcast();
+    this.checkMarketSessionReady();
+    return { ok: true };
+  }
+
+  private checkMarketSessionReady(): void {
+    if (this.state.phase !== 'MARKET_SESSION' || !this.state.marketSession?.active) return;
+
+    const requiredHumans = this.state.players.filter(
+      (p) => !p.isBankrupt && !p.isBot && !p.isAutoPlay && p.connected
+    );
+    const readySet = new Set(this.state.marketSession.readyPlayerIds);
+    const allReady = requiredHumans.every((p) => readySet.has(p.id));
+
+    if (allReady) {
+      this.closeMarketSession('all_ready');
+    }
+  }
+
+  private runAiWeeklyStockTrades(): number {
+    if (this.marketAiSettled) return 0;
+    this.marketAiSettled = true;
+
+    let tradeCount = 0;
+    const autoTraders = this.state.players.filter(
+      (p) => !p.isBankrupt && (p.isBot || p.isAutoPlay || !p.connected)
+    );
+
+    for (const trader of autoTraders) {
+      // Take profit on any holding up >= 12%
+      for (const [code, h] of Object.entries({ ...trader.holdings })) {
+        const st = this.state.stocks[code];
+        if (!st || h.shares <= 0) continue;
+        if (st.price >= h.avgCost * 1.12) {
+          const sellQty = Math.max(1, Math.floor(h.shares / 2));
+          const proceeds = sellQty * st.price;
+          const remaining = h.shares - sellQty;
+          if (remaining <= 0) delete trader.holdings[code];
+          else trader.holdings[code] = { shares: remaining, avgCost: h.avgCost };
+          this.applyCashDelta(trader.id, proceeds, `AI 沽出 ${code} ×${sellQty}`);
+          tradeCount++;
+        }
+      }
+
+      // Buy a modest position if ample cash (> $6,000)
+      if (trader.cash > 6000) {
+        const candidate = HK_STOCKS[Math.floor(Math.random() * HK_STOCKS.length)];
+        const st = this.state.stocks[candidate.code];
+        if (st && st.price > 0) {
+          const budget = Math.min(1800, Math.floor(trader.cash * 0.14));
+          const qty = Math.floor(budget / st.price);
+          if (qty > 0) {
+            const cost = qty * st.price;
+            const prev = trader.holdings[st.code] ?? { shares: 0, avgCost: 0 };
+            const totalShares = prev.shares + qty;
+            const newAvg = (prev.shares * prev.avgCost + cost) / totalShares;
+            trader.holdings[st.code] = {
+              shares: totalShares,
+              avgCost: Math.round(newAvg * 100) / 100,
+            };
+            this.applyCashDelta(trader.id, -cost, `AI 買入 ${st.code} ×${qty}`);
+            tradeCount++;
+          }
+        }
+      }
+    }
+
+    return tradeCount;
+  }
+
+  private closeMarketSession(reason: 'all_ready' | 'timeout'): void {
+    if (this.state.phase !== 'MARKET_SESSION' || !this.state.marketSession?.active) return;
+
+    if (this.marketSessionTimer) {
+      clearTimeout(this.marketSessionTimer);
+      this.marketSessionTimer = null;
+    }
+
+    const aiTrades = this.runAiWeeklyStockTrades();
+    this.state.marketSession = null;
+
+    const activePlayer = this.getActivePlayer();
+    const summary =
+      reason === 'all_ready'
+        ? `開市結束${aiTrades > 0 ? `（AI ${aiTrades} 筆）` : ''} · ${activePlayer?.name ?? ''} 回合`
+        : `開市結束 · ${activePlayer?.name ?? ''} 回合`;
+
+    this.setToast(summary, 'gold');
+    this.enterWaitingRoll();
+  }
+
+  private validateStockTradeAccess(playerId: string): { ok: boolean; player?: PlayerState; error?: string } {
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) {
+      return { ok: false, error: '玩家無法交易港股' };
+    }
+    const isCollectiveOpen =
+      this.state.phase === 'MARKET_SESSION' && Boolean(this.state.marketSession?.active);
+    if (isCollectiveOpen) {
+      return { ok: true, player };
+    }
+
+    // Sat-Sun: market closed (read-only)
+    if (this.state.dayOfWeek >= 6) {
+      return { ok: false, error: '港股週末休市，逢星期一至五開市交易' };
+    }
+    if (this.state.phase === 'AUCTION') {
+      return { ok: false, error: '拍賣進行中，暫停港股交易' };
+    }
+    if (this.state.phase === 'GAME_OVER' || this.state.phase === 'LOBBY') {
+      return { ok: false, error: '目前無法交易港股' };
+    }
+    // Tue-Fri (and Mon post-session): open during the player's own turn
     const active = this.getActivePlayer();
     if (!active || active.id !== playerId) {
-      return { ok: false, error: '只能在自己回合買賣港股' };
+      return { ok: false, error: '星期二至五請於自己回合內交易港股' };
     }
-    if (this.state.phase !== 'WAITING_ROLL' && this.state.phase !== 'ACTION_REQUIRED') {
-      return { ok: false, error: '目前階段無法交易港股' };
+    return { ok: true, player };
+  }
+
+  public buyStock(playerId: string, code: string, shares: number): { ok: boolean; error?: string } {
+    const access = this.validateStockTradeAccess(playerId);
+    if (!access.ok || !access.player) {
+      return { ok: false, error: access.error };
     }
+    const player = access.player;
     const stock = this.state.stocks[code];
     if (!stock) return { ok: false, error: '找不到該股票代號' };
     const qty = Math.floor(shares);
     if (qty <= 0) return { ok: false, error: '股數無效' };
     const cost = qty * stock.price;
-    if (active.cash < cost) return { ok: false, error: '現金不足' };
+    if (player.cash < cost) return { ok: false, error: '現金不足' };
 
-    const prev = active.holdings[code] ?? { shares: 0, avgCost: 0 };
+    const prev = player.holdings[code] ?? { shares: 0, avgCost: 0 };
     const totalShares = prev.shares + qty;
     const newAvg = (prev.shares * prev.avgCost + cost) / totalShares;
-    active.holdings[code] = {
+    player.holdings[code] = {
       shares: totalShares,
       avgCost: Math.round(newAvg * 100) / 100,
     };
 
-    this.applyCashDelta(active.id, -cost, `買入 ${code} ×${qty}`);
-    this.setToast(`${active.name} 以 ${formatHKD(stock.price)} 買入 ${qty} 股 ${stock.name}`, 'neutral');
+    this.applyCashDelta(player.id, -cost, `買入 ${code} ×${qty}`);
+    this.setToast(`${player.name} 以 ${formatHKD(stock.price)} 買入 ${qty} 股 ${stock.name}`, 'neutral');
     this.broadcast();
     return { ok: true };
   }
 
   public sellStock(playerId: string, code: string, shares: number): { ok: boolean; error?: string } {
-    const active = this.getActivePlayer();
-    if (!active || active.id !== playerId) {
-      return { ok: false, error: '只能在自己回合買賣港股' };
+    const access = this.validateStockTradeAccess(playerId);
+    if (!access.ok || !access.player) {
+      return { ok: false, error: access.error };
     }
-    if (this.state.phase !== 'WAITING_ROLL' && this.state.phase !== 'ACTION_REQUIRED') {
-      return { ok: false, error: '目前階段無法交易港股' };
-    }
+    const player = access.player;
     const stock = this.state.stocks[code];
     if (!stock) return { ok: false, error: '找不到該股票代號' };
-    const prev = active.holdings[code];
+    const prev = player.holdings[code];
     const qty = Math.floor(shares);
     if (!prev || qty <= 0 || prev.shares < qty) {
       return { ok: false, error: '持股數量不足' };
@@ -1129,13 +2300,13 @@ export class GameRoom {
     const proceeds = qty * stock.price;
     const remaining = prev.shares - qty;
     if (remaining <= 0) {
-      delete active.holdings[code];
+      delete player.holdings[code];
     } else {
-      active.holdings[code] = { shares: remaining, avgCost: prev.avgCost };
+      player.holdings[code] = { shares: remaining, avgCost: prev.avgCost };
     }
 
-    this.applyCashDelta(active.id, proceeds, `沽出 ${code} ×${qty}`);
-    this.setToast(`${active.name} 以 ${formatHKD(stock.price)} 沽出 ${qty} 股 ${stock.name}`, 'emerald');
+    this.applyCashDelta(player.id, proceeds, `沽出 ${code} ×${qty}`);
+    this.setToast(`${player.name} 以 ${formatHKD(stock.price)} 沽出 ${qty} 股 ${stock.name}`, 'emerald');
     this.broadcast();
     return { ok: true };
   }
@@ -1155,207 +2326,321 @@ export class GameRoom {
       this.setToast(`港股快訊：${activeNews.headline}`, activeNews.bias >= 0 ? 'emerald' : 'crimson');
     }
 
+    // Apply primed INSIDER_TIP surge on its exact target trading day (Mon-Fri)
+    const shouldApplySurge =
+      this.pendingSurgeStockCode !== null &&
+      (this.pendingSurgeTargetDay === null || this.state.dayNumber >= this.pendingSurgeTargetDay);
+    const surgeCode = shouldApplySurge ? this.pendingSurgeStockCode : null;
+    if (shouldApplySurge) {
+      this.pendingSurgeStockCode = null;
+      this.pendingSurgeTargetDay = null;
+    }
+
     for (const def of HK_STOCKS) {
       const st = this.state.stocks[def.code];
       if (!st) continue;
-      st.previousPrice = st.price;
+      const prevClose = st.price;
+      st.previousPrice = prevClose;
 
       let pctMove = (Math.random() * 2 - 1) * def.volatility;
-      if (activeNews && (activeNews.affectedSector === 'all' || activeNews.affectedSector === def.sector)) {
+      if (surgeCode && def.code === surgeCode) {
+        // Insider tip guaranteed surge (+16% to +24%)
+        pctMove = 0.16 + Math.random() * 0.08;
+      } else if (activeNews && (activeNews.affectedSector === 'all' || activeNews.affectedSector === def.sector)) {
         pctMove += activeNews.bias;
       }
-      // Subtle mean reversion toward initialPrice so stocks stay exciting & bounded
-      const meanPull = ((def.initialPrice - st.price) / def.initialPrice) * 0.08;
-      let nextPrice = Math.round(st.price * (1 + pctMove + meanPull));
-      if (nextPrice === st.price) {
-        nextPrice += Math.random() < 0.5 ? 1 : -1;
+      const meanPull = ((def.initialPrice - prevClose) / def.initialPrice) * 0.08;
+      let nextPrice = Math.round(prevClose * (1 + pctMove + (surgeCode === def.code ? 0 : meanPull)));
+      if (nextPrice === prevClose) {
+        nextPrice += surgeCode === def.code ? 2 : Math.random() < 0.5 ? 1 : -1;
       }
       nextPrice = Math.max(def.minPrice, Math.min(def.maxPrice, nextPrice));
 
-      st.price = nextPrice;
-      st.history = [...st.history.slice(-11), nextPrice];
+      const candle = buildCandle(
+        def,
+        prevClose,
+        nextPrice,
+        this.state.dayNumber,
+        this.state.weekNumber,
+        this.state.dayOfWeek
+      );
+      st.price = candle.close;
+      st.candles = [...(st.candles ?? []).slice(-23), candle];
+      st.history = st.candles.map((c) => c.close);
     }
   }
 
   // =========================================================================
-  // PHASE 2 MODULE 3: HK JOCKEY CLUB & SIC BO (馬會娛樂)
+  // SPECIAL INVENTORY ITEMS (稀世道具)
   // =========================================================================
 
-  public betHorseRace(
+  public useItem(
     playerId: string,
-    horseId: string,
-    stake: number
-  ): { ok: boolean; result?: HorseRaceResult; error?: string } {
-    const active = this.getActivePlayer();
-    if (!active || active.id !== playerId) {
-      return { ok: false, error: '只能在自己回合參與馬會娛樂' };
-    }
-    if (this.state.phase !== 'WAITING_ROLL' && this.state.phase !== 'ACTION_REQUIRED') {
-      return { ok: false, error: '目前階段無法投注' };
-    }
-    if (this.state.casinoUsedThisTurn) {
-      return { ok: false, error: '每回合限玩一次馬會娛樂' };
-    }
-    if (!CASINO_STAKES.includes(stake as (typeof CASINO_STAKES)[number])) {
-      return { ok: false, error: '注碼無效' };
-    }
-    if (active.cash < stake) {
-      return { ok: false, error: '現金不足' };
-    }
-    const chosen = HK_HORSES.find((h) => h.id === horseId);
-    if (!chosen) return { ok: false, error: '找不到該賽駒' };
+    itemId: string,
+    tileId?: number
+  ): { ok: boolean; message?: string; error?: string } {
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    const idx = player.inventory.findIndex((it) => it.id === itemId);
+    if (idx === -1) return { ok: false, error: '背包中沒有此道具' };
 
-    this.state.casinoUsedThisTurn = true;
-    this.applyCashDelta(active.id, -stake, `沙田跑馬 (${chosen.name})`);
+    const item = player.inventory[idx];
 
-    // Gently ensure at least 12s remain on turn timer during 3s race animation
-    if (this.state.turnExpiresAt && this.state.turnExpiresAt - Date.now() < 12000) {
-      this.armTurnTimer(12000);
+    if (item.type === 'RENT_SHIELD' || item.type === 'TAX_WAIVER') {
+      return { ok: false, error: '此道具為被動護盾，遇上租金或稅項時將自動觸發' };
     }
 
-    // Weighted winner draw
-    const r = Math.random();
-    let acc = 0;
-    let winner = HK_HORSES[0];
-    for (const h of HK_HORSES) {
-      acc += h.probability;
-      if (r <= acc) {
-        winner = h;
-        break;
+    if (item.type === 'FREE_BUILD') {
+      const ownedProps = Object.values(this.state.properties).filter((prop) => {
+        const t = getTileById(prop.tileId);
+        return prop.ownerId === playerId && t?.type === 'property' && prop.houses < 5;
+      });
+      const targetProp =
+        (tileId !== undefined ? ownedProps.find((p) => p.tileId === tileId) : ownedProps[0]) ??
+        ownedProps[0];
+
+      if (!targetProp) {
+        return { ok: false, error: '你目前沒有可免費加建的物業' };
       }
-    }
 
-    const won = winner.id === chosen.id;
-    const payout = won ? Math.round(stake * chosen.multiplier) : 0;
-    const profit = payout - stake;
-
-    // Generate 5 smooth checkpoints per horse (winner finishes at 100, others at 84..96)
-    const progressCurves: Record<string, number[]> = {};
-    for (const h of HK_HORSES) {
-      const isWin = h.id === winner.id;
-      const p1 = 16 + Math.floor(Math.random() * 14);
-      const p2 = p1 + 18 + Math.floor(Math.random() * 16);
-      const p3 = p2 + 18 + Math.floor(Math.random() * 16);
-      const p4 = isWin ? 100 : Math.min(96, Math.max(82, p3 + 10 + Math.floor(Math.random() * 12)));
-      progressCurves[h.id] = [0, p1, Math.min(72, p2), Math.min(89, p3), p4];
-    }
-
-    const raceResult: HorseRaceResult = {
-      id: randomId('race'),
-      kind: 'horse',
-      playerId: active.id,
-      playerName: active.name,
-      chosenHorseId: chosen.id,
-      winnerHorseId: winner.id,
-      stake,
-      payout,
-      profit,
-      won,
-      settled: false,
-      progressCurves,
-      timestamp: Date.now(),
-    };
-
-    this.state.lastCasinoResult = raceResult;
-    this.broadcast();
-
-    if (this.casinoTimer) clearTimeout(this.casinoTimer);
-    this.casinoTimer = setTimeout(() => {
-      if (this.state.lastCasinoResult?.id === raceResult.id && this.state.lastCasinoResult.kind === 'horse') {
-        this.state.lastCasinoResult = { ...this.state.lastCasinoResult, settled: true };
-      }
-      if (won && payout > 0) {
-        this.applyCashDelta(active.id, payout, `沙田派彩 (${winner.name})`);
-        if (profit >= 2000) {
-          this.setToast(`${active.name} 於沙田馬場押中「${winner.name}」，狂贏 +${formatHKD(profit)}！`, 'gold');
-        } else {
-          this.setToast(`${active.name} 押中「${winner.name}」，獲派彩 ${formatHKD(payout)}`, 'emerald');
-        }
-      } else {
-        this.setToast(`沙田賽事：「${winner.name}」奪冠`, 'neutral');
-      }
+      player.inventory.splice(idx, 1);
+      targetProp.houses += 1;
+      const tileName = getTileById(targetProp.tileId)?.name ?? '物業';
+      const grade = targetProp.houses === 5 ? '五星酒店' : `第 ${targetProp.houses} 棟洋房`;
+      this.setToast(`${player.name} 使用「免費加建券」，於 ${tileName} 免費建成${grade}！`, 'gold');
       this.broadcast();
-    }, 3000);
+      return { ok: true, message: `已於 ${tileName} 免費加建${grade}` };
+    }
 
-    return { ok: true, result: raceResult };
+    if (item.type === 'INSIDER_TIP') {
+      player.inventory.splice(idx, 1);
+      const target = getNextTradingDayTarget(this.state.dayNumber, this.state.dayOfWeek);
+      if (!this.pendingSurgeStockCode) {
+        const chosen = HK_STOCKS[Math.floor(Math.random() * HK_STOCKS.length)];
+        this.pendingSurgeStockCode = chosen.code;
+      }
+      this.pendingSurgeTargetDay = target.targetDay;
+      const stock = this.state.stocks[this.pendingSurgeStockCode];
+      player.insiderTip = {
+        stockCode: stock.code,
+        stockName: stock.name,
+        targetDay: target.targetDay,
+      };
+      this.pushCardReveal({
+        recipientId: player.id,
+        recipientName: player.name,
+        recipientColor: player.color,
+        category: 'SKILL',
+        title: '內幕貼士啟動',
+        description: `機密消息指 ${target.label} 焦點股將大幅抽升，請把握交易時段部署。`,
+        effectLabel: `鎖定 ${target.label} 急升股`,
+        tone: 'special',
+        iconKey: 'insider_tip',
+        savedToHand: false,
+        sourceLabel: '道具啟用',
+        requiresConfirm: false,
+      });
+      this.setToast(
+        `${player.name} 啟用了「內幕貼士」，已掌握 ${target.label} 急升焦點股！`,
+        'gold'
+      );
+      this.broadcast();
+      return { ok: true, message: `內幕消息：${target.label} ${stock.code} ${stock.name} 勢必急升！` };
+    }
+
+    return { ok: false, error: '無法使用此道具' };
   }
 
-  public betSicBo(
-    playerId: string,
-    betType: SicBoBetType,
-    stake: number
-  ): { ok: boolean; result?: SicBoResult; error?: string } {
-    const active = this.getActivePlayer();
-    if (!active || active.id !== playerId) {
-      return { ok: false, error: '只能在自己回合參與馬會娛樂' };
-    }
-    if (this.state.phase !== 'WAITING_ROLL' && this.state.phase !== 'ACTION_REQUIRED') {
-      return { ok: false, error: '目前階段無法投注' };
-    }
-    if (this.state.casinoUsedThisTurn) {
-      return { ok: false, error: '每回合限玩一次馬會娛樂' };
-    }
-    if (!CASINO_STAKES.includes(stake as (typeof CASINO_STAKES)[number])) {
-      return { ok: false, error: '注碼無效' };
-    }
-    if (active.cash < stake) {
-      return { ok: false, error: '現金不足' };
-    }
+  private nudgeSingleStockWithCandle(code: string, pct: number): void {
+    const def = HK_STOCKS.find((s) => s.code === code);
+    const st = this.state.stocks[code];
+    if (!def || !st) return;
+    const prevClose = st.price;
+    st.previousPrice = prevClose;
+    let nextPrice = Math.round(prevClose * (1 + pct));
+    if (nextPrice === prevClose) nextPrice += pct >= 0 ? 1 : -1;
+    nextPrice = Math.max(def.minPrice, Math.min(def.maxPrice, nextPrice));
+    const candle = buildCandle(
+      def,
+      prevClose,
+      nextPrice,
+      this.state.dayNumber,
+      this.state.weekNumber,
+      this.state.dayOfWeek
+    );
+    st.price = candle.close;
+    st.candles = [...(st.candles ?? []).slice(-23), candle];
+    st.history = st.candles.map((c) => c.close);
+  }
 
-    this.state.casinoUsedThisTurn = true;
-    const d1 = Math.floor(Math.random() * 6) + 1;
-    const d2 = Math.floor(Math.random() * 6) + 1;
-    const d3 = Math.floor(Math.random() * 6) + 1;
-    const total = d1 + d2 + d3;
-    const isTriple = d1 === d2 && d2 === d3;
-
-    let won = false;
-    let multiplier = 0;
-    if (betType === 'big' && !isTriple && total >= 11 && total <= 17) {
-      won = true;
-      multiplier = 2;
-    } else if (betType === 'small' && !isTriple && total >= 4 && total <= 10) {
-      won = true;
-      multiplier = 2;
-    } else if (betType === 'triple' && isTriple) {
-      won = true;
-      multiplier = 15;
+  private findNearestUnownedProperty(fromTileId: number): number | null {
+    const visited = new Set<number>([fromTileId]);
+    const queue = [fromTileId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const tile = getTileById(cur);
+      if (!tile) continue;
+      if (cur !== fromTileId && tile.type === 'property' && !this.state.properties[cur]) {
+        return cur;
+      }
+      for (const nb of tile.neighbors) {
+        if (!visited.has(nb)) {
+          visited.add(nb);
+          queue.push(nb);
+        }
+      }
     }
+    return null;
+  }
 
-    const payout = won ? stake * multiplier : 0;
-    const profit = payout - stake;
-    const label = betType === 'big' ? '買大' : betType === 'small' ? '買細' : '圍骰';
-
-    // Apply net cash change immediately
-    this.applyCashDelta(active.id, profit, `澳門骰寶 (${label})`);
-
-    if (profit >= 2000) {
-      this.setToast(`${active.name} 澳門骰寶「${label}」開出 ${d1}-${d2}-${d3}，大贏 +${formatHKD(profit)}！`, 'gold');
-    } else if (won) {
-      this.setToast(`${active.name} 骰寶「${label}」開出 ${total} 點，贏得 +${formatHKD(profit)}`, 'emerald');
-    } else {
-      this.setToast(`${active.name} 骰寶開出 ${d1}-${d2}-${d3} (${total}點)，未中彩`, 'neutral');
+  private applyCustomCardEffect(active: PlayerState, card: HKCard): boolean {
+    const effect = card.customEffect;
+    if (!effect) return false;
+    switch (effect) {
+      case 'RENT_BONUS': {
+        const count = Object.values(this.state.properties).filter(
+          (p) => p.ownerId === active.id && !p.mortgaged
+        ).length;
+        const amt = Math.max(300, Math.min(1500, count * 150));
+        this.applyCashDelta(active.id, amt, card.title, active.position);
+        this.setToast(`${active.name}：${card.title} +${formatHKD(amt)}`, 'emerald');
+        return false;
+      }
+      case 'HOUSE_BONUS': {
+        const lvls = Object.values(this.state.properties)
+          .filter((p) => p.ownerId === active.id)
+          .reduce((s, p) => s + p.houses, 0);
+        const amt = Math.max(300, Math.min(1600, lvls * 200));
+        this.applyCashDelta(active.id, amt, card.title, active.position);
+        this.setToast(`${active.name}：${card.title} +${formatHKD(amt)}`, 'emerald');
+        return false;
+      }
+      case 'VOUCHER_ALL': {
+        for (const p of this.state.players) {
+          if (p.isBankrupt) continue;
+          const amt = p.id === active.id ? 800 : 300;
+          this.applyCashDelta(p.id, amt, card.title);
+        }
+        this.setToast(`${active.name}：全民派消費券！全員 +$300，${active.name} 共得 +$800`, 'emerald');
+        return false;
+      }
+      case 'MTR_SHARES': {
+        const st = this.state.stocks['0066'];
+        if (st) {
+          const prev = active.holdings['0066'] ?? { shares: 0, avgCost: 0 };
+          const totalShares = prev.shares + 2;
+          const newAvg = (prev.shares * prev.avgCost + st.price * 2) / totalShares;
+          active.holdings['0066'] = {
+            shares: totalShares,
+            avgCost: Math.round(newAvg * 100) / 100,
+          };
+          this.setToast(`${active.name} 獲贈 2 股 0066 港鐵公司！`, 'emerald');
+        }
+        return false;
+      }
+      case 'BLUECHIP_UP': {
+        const pool = ['0005', '0001', '0066'];
+        const code = pool[Math.floor(Math.random() * pool.length)];
+        this.nudgeSingleStockWithCandle(code, 0.08);
+        this.setToast(`藍籌重磅利好：${code} 即時急升 +8%！`, 'emerald');
+        return false;
+      }
+      case 'EXTRA_ROLL': {
+        this.state.pendingExtraRoll = true;
+        this.setToast(`${active.name}：順風再擲一次！`, 'gold');
+        return false;
+      }
+      case 'JUMP_UNOWNED': {
+        const dest = this.findNearestUnownedProperty(active.position);
+        if (dest === null) {
+          this.applyCashDelta(active.id, 500, card.title, active.position);
+          this.setToast(`${active.name}：全場物業已售罄，改發 +$500`, 'emerald');
+          return false;
+        }
+        const from = active.position;
+        active.position = dest;
+        active.lastTileId = null;
+        this.state.phase = 'MOVING';
+        this.state.lastMove = {
+          id: randomId('mv'),
+          playerId: active.id,
+          from,
+          to: dest,
+          path: [dest],
+          movePath: [from, dest],
+          isInitialRoll: false,
+          passedGo: false,
+          dice: this.state.lastDice ?? 1,
+          timestamp: Date.now(),
+        };
+        this.broadcast();
+        this.phaseTimer = setTimeout(() => {
+          this.resolveLanding(active, dest, this.state.lastDice ?? 3);
+        }, 650);
+        return true; // handled async transition
+      }
+      case 'SLOW_NEXT_ROLL': {
+        active.maxNextRoll = 3;
+        this.setToast(`${active.name}：訊號故障延誤，下一次擲骰限 1–3 點`, 'crimson');
+        return false;
+      }
+      case 'TYPHOON_ALL_DOWN': {
+        for (const def of HK_STOCKS) {
+          this.nudgeSingleStockWithCandle(def.code, -0.05);
+        }
+        this.setToast(`十號風球懸掛：全線港股即時下跌 -5%！`, 'crimson');
+        return false;
+      }
+      case 'PENNY_DOWN': {
+        this.nudgeSingleStockWithCandle('8888', -0.12);
+        this.setToast(`細價股斬倉潮：8888 旺角細價股急瀉 -12%！`, 'crimson');
+        return false;
+      }
+      case 'TECH_DOWN': {
+        this.nudgeSingleStockWithCandle('0700', -0.08);
+        this.setToast(`科技板塊回吐：0700 騰訊控股下跌 -8%！`, 'crimson');
+        return false;
+      }
+      case 'WINDOW_INSPECT': {
+        const lvls = Object.values(this.state.properties)
+          .filter((p) => p.ownerId === active.id)
+          .reduce((s, p) => s + p.houses, 0);
+        const amt = Math.max(200, Math.min(2000, lvls * 200));
+        this.applyCashDelta(active.id, -amt, card.title, active.position);
+        this.setToast(`${active.name}：${card.title} -${formatHKD(amt)}`, 'crimson');
+        return this.checkBankruptcy(active);
+      }
+      case 'LEAK_PAY_ALL': {
+        const others = this.state.players.filter((p) => !p.isBankrupt && p.id !== active.id);
+        const total = others.length * 200;
+        if (total > 0) {
+          this.applyCashDelta(active.id, -total, card.title, active.position);
+          for (const o of others) this.applyCashDelta(o.id, 200, card.title);
+          this.setToast(`${active.name}：${card.title}，共賠付 -${formatHKD(total)}`, 'crimson');
+        }
+        return this.checkBankruptcy(active);
+      }
+      case 'STAMP_DUTY': {
+        const amt = Math.max(300, Math.min(1500, Math.round(active.cash * 0.1)));
+        this.applyCashDelta(active.id, -amt, card.title, active.position);
+        this.setToast(`${active.name}：${card.title} -${formatHKD(amt)}`, 'crimson');
+        return this.checkBankruptcy(active);
+      }
+      case 'CHARITY_LOWEST': {
+        const alive = this.state.players.filter((p) => !p.isBankrupt);
+        if (alive.length <= 1) return false;
+        const minCash = Math.min(...alive.map((p) => p.cash));
+        const receiver = alive.find((p) => p.cash === minCash && p.id !== active.id);
+        if (!receiver) {
+          this.setToast(`${active.name} 已是現金最少玩家，免捐善款`, 'neutral');
+          return false;
+        }
+        this.applyCashDelta(active.id, -400, card.title, active.position);
+        this.applyCashDelta(receiver.id, 400, card.title);
+        this.setToast(`${active.name} 向 ${receiver.name} 捐贈 $400 善款`, 'crimson');
+        return this.checkBankruptcy(active);
+      }
     }
-
-    const sicBoResult: SicBoResult = {
-      id: randomId('sb'),
-      kind: 'sicbo',
-      playerId: active.id,
-      playerName: active.name,
-      betType,
-      dice: [d1, d2, d3],
-      total,
-      isTriple,
-      stake,
-      payout,
-      profit,
-      won,
-      timestamp: Date.now(),
-    };
-
-    this.state.lastCasinoResult = sicBoResult;
-    this.broadcast();
-    return { ok: true, result: sicBoResult };
   }
 
   public confirmCard(playerId: string): { ok: boolean; error?: string } {
@@ -1371,6 +2656,13 @@ export class GameRoom {
     this.clearAllTimers();
     const card = action.card;
     this.state.pendingAction = null;
+
+    if (card.customEffect) {
+      const handled = this.applyCustomCardEffect(active, card);
+      if (handled) return { ok: true };
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
 
     if (card.cashDelta) {
       this.applyCashDelta(active.id, card.cashDelta, card.title, active.position);
@@ -1391,37 +2683,27 @@ export class GameRoom {
     if (card.moveTo !== undefined) {
       const from = active.position;
       const to = card.moveTo;
-      const steps = (to - from + 40) % 40;
-      const path: number[] = [];
-      let passedGo = false;
-      for (let s = 1; s <= steps; s++) {
-        const next = (from + s) % 40;
-        path.push(next);
-        if (next === 0) passedGo = true;
-      }
       active.position = to;
-      if (passedGo) {
-        this.payGoSalaryAndDividends(active);
-      }
+      active.lastTileId = null;
       this.state.phase = 'MOVING';
       this.state.lastMove = {
         id: randomId('mv'),
         playerId: active.id,
         from,
         to,
-        path,
-        passedGo,
-        dice: this.state.lastDice ?? [1, 1],
-        isDoubles: false,
+        path: [to],
+        movePath: [from, to],
+        isInitialRoll: false,
+        passedGo: false,
+        dice: this.state.lastDice ?? 1,
         timestamp: Date.now(),
       };
       this.broadcast();
 
-      const animMs = 400 + Math.min(steps, 12) * 140;
       this.phaseTimer = setTimeout(() => {
-        const diceTotal = this.state.lastDice ? this.state.lastDice[0] + this.state.lastDice[1] : 7;
+        const diceTotal = this.state.lastDice ?? 4;
         this.resolveLanding(active, to, diceTotal);
-      }, animMs);
+      }, 650);
       return { ok: true };
     }
 
@@ -1430,17 +2712,32 @@ export class GameRoom {
   }
 
   public buildHouse(playerId: string, tileId: number): { ok: boolean; error?: string } {
+    if (this.state.phase === 'MARKET_SESSION') {
+      return { ok: false, error: '週一集體開市中，請於正常回合興建洋房' };
+    }
+    if (this.state.phase === 'AUCTION') {
+      return { ok: false, error: '拍賣進行中，請稍後再興建洋房' };
+    }
+    if (this.state.phase === 'GAME_OVER') {
+      return { ok: false, error: '遊戲已結束' };
+    }
     const active = this.getActivePlayer();
     if (!active || active.id !== playerId) {
       return { ok: false, error: '只能在自己回合興建洋房' };
     }
-    const tile = BOARD_TILES[tileId];
+    const tile = getTileById(tileId);
     const prop = this.state.properties[tileId];
-    if (!tile || tile.type !== 'property' || !tile.colorGroup || !tile.houseCost || !prop || prop.ownerId !== playerId) {
+    if (!tile || tile.type !== 'property' || !tile.houseCost || !prop || prop.ownerId !== playerId) {
       return { ok: false, error: '你未擁有此地皮' };
     }
-    if (!this.ownsColorGroup(playerId, tile.colorGroup)) {
-      return { ok: false, error: '需集齊同色地段方可興建洋房' };
+    if (prop.mortgaged) {
+      return { ok: false, error: '已按揭物業不可興建洋房' };
+    }
+    if (active.position !== tileId) {
+      return { ok: false, error: '需踩返此格先可加建洋房' };
+    }
+    if (this.state.upgradedThisLanding) {
+      return { ok: false, error: '本次停留已加建過一次' };
     }
     if (prop.houses >= 5) {
       return { ok: false, error: '已達最高級別（五星酒店）' };
@@ -1451,9 +2748,196 @@ export class GameRoom {
 
     this.applyCashDelta(active.id, -tile.houseCost, `興建 ${tile.name}`, tile.id);
     prop.houses += 1;
+    this.state.upgradedThisLanding = true;
     const label = prop.houses === 5 ? '五星酒店' : `第 ${prop.houses} 棟洋房`;
     this.setToast(`${active.name} 於 ${tile.name} 興建了${label}`, 'gold');
+
+    if (this.state.phase === 'ACTION_REQUIRED' && this.state.pendingAction?.type === 'BUILD_OR_END') {
+      this.clearAllTimers();
+      this.state.pendingAction = null;
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
+
     this.broadcast();
+    return { ok: true };
+  }
+
+  public respondCardChoice(playerId: string, useVoucher: boolean): { ok: boolean; error?: string } {
+    const active = this.getActivePlayer();
+    if (!active || active.id !== playerId || this.state.phase !== 'ACTION_REQUIRED') {
+      return { ok: false, error: '目前沒有待決定的卡片選擇' };
+    }
+    const action = this.state.pendingAction;
+    if (!action || action.tileId === undefined) {
+      return { ok: false, error: '無效操作' };
+    }
+    const tile = getTileById(action.tileId);
+    if (!tile) return { ok: false, error: '找不到車站' };
+    const lineColor = MTR_LINE_META[tile.line]?.color ?? '#D4AF37';
+
+    this.clearAllTimers();
+    this.state.pendingAction = null;
+
+    if (action.type === 'RENT_SHIELD_CHOICE') {
+      const rent = action.price ?? 0;
+      const owner = this.state.players.find((p) => p.id === action.ownerId);
+      if (useVoucher) {
+        const idx = active.inventory.findIndex((it) => it.type === 'RENT_SHIELD');
+        if (idx === -1) return { ok: false, error: '卡袋中沒有免租金牌' };
+        active.inventory.splice(idx, 1);
+        this.setLandingFeedback({
+          playerId: active.id,
+          playerName: active.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          ownerId: owner?.id,
+          ownerName: owner?.name,
+          amount: 0,
+          kind: 'shield',
+          summary: '已使用免租金牌',
+        });
+        this.setToast(`${active.name} 使用「免租金牌」，豁免 ${tile.name} 租金 ${formatHKD(rent)}！`, 'emerald');
+      } else {
+        this.applyCashDelta(active.id, -rent, `租金 (${tile.name})`, tile.id);
+        if (owner) this.applyCashDelta(owner.id, rent, `收租 (${tile.name})`, tile.id);
+        this.setLandingFeedback({
+          playerId: active.id,
+          playerName: active.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          ownerId: owner?.id,
+          ownerName: owner?.name,
+          amount: -rent,
+          kind: 'rent',
+          summary: '繳付租金',
+        });
+        this.setToast(`${active.name} 保留免租金牌，向 ${owner?.name ?? '地主'} 繳付 ${tile.name} 租金 ${formatHKD(rent)}`, 'crimson');
+        if (this.checkBankruptcy(active)) return { ok: true };
+      }
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
+
+    if (action.type === 'TAX_WAIVER_CHOICE') {
+      const tax = action.price ?? 1000;
+      if (useVoucher) {
+        const idx = active.inventory.findIndex((it) => it.type === 'TAX_WAIVER');
+        if (idx === -1) return { ok: false, error: '卡袋中沒有差餉豁免書' };
+        active.inventory.splice(idx, 1);
+        this.setLandingFeedback({
+          playerId: active.id,
+          playerName: active.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          amount: 0,
+          kind: 'shield',
+          summary: '已使用差餉豁免書',
+        });
+        this.setToast(`${active.name} 使用「差餉豁免書」，免繳 ${tile.name} ${formatHKD(tax)}！`, 'emerald');
+      } else {
+        this.applyCashDelta(active.id, -tax, tile.name, tile.id);
+        this.setLandingFeedback({
+          playerId: active.id,
+          playerName: active.name,
+          tileId: tile.id,
+          tileName: tile.name,
+          lineColor,
+          amount: -tax,
+          kind: 'tax',
+          summary: '繳納庫房稅項',
+        });
+        this.setToast(`${active.name} 保留豁免書，照繳 ${tile.name} ${formatHKD(tax)}`, 'crimson');
+        if (this.checkBankruptcy(active)) return { ok: true };
+      }
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
+
+    if (action.type === 'SUPPLY_CHOICE') {
+      if (useVoucher) {
+        // Draw 1 Chance card
+        const pool = HK_CARDS.filter((c) => c.deck === 'chance');
+        const card = pool[Math.floor(Math.random() * pool.length)];
+        const vis = this.mapHkCardVisual(card);
+        this.state.phase = 'ACTION_REQUIRED';
+        this.state.pendingAction = {
+          type: 'CARD_REVEAL',
+          tileId: tile.id,
+          card,
+        };
+        this.pushCardReveal({
+          recipientId: active.id,
+          recipientName: active.name,
+          recipientColor: active.color,
+          category: 'CHANCE',
+          title: card.title,
+          description: card.description,
+          effectLabel: vis.effectLabel,
+          tone: vis.tone,
+          iconKey: vis.iconKey,
+          savedToHand: false,
+          sourceLabel: '休憩補給站',
+          requiresConfirm: true,
+        });
+        this.setToast(`${active.name} 於補給站選擇抽取機會卡：${card.title}`, 'gold');
+        this.armTurnTimer();
+        this.broadcast();
+        this.scheduleAutoActionIfNeeded();
+        return { ok: true };
+      }
+      this.applyCashDelta(active.id, 400, `休憩補給 (${tile.name})`, tile.id);
+      this.setLandingFeedback({
+        playerId: active.id,
+        playerName: active.name,
+        tileId: tile.id,
+        tileName: tile.name,
+        lineColor,
+        amount: 400,
+        kind: 'bonus',
+        summary: '補給現金獎勵',
+      });
+      this.setToast(`${active.name} 於休憩補給站領取 $400 現金！`, 'emerald');
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
+
+    if (action.type === 'BUILD_OR_END') {
+      const prop = this.state.properties[tile.id];
+      if (!useVoucher || !prop || prop.ownerId !== active.id || prop.houses >= 5 || prop.mortgaged || this.state.upgradedThisLanding) {
+        this.finishOrRepeatTurn(active);
+        return { ok: true };
+      }
+      const idx = active.inventory.findIndex((it) => it.type === 'FREE_BUILD');
+      if (idx === -1) return { ok: false, error: '卡袋中沒有免費加建券' };
+      active.inventory.splice(idx, 1);
+      prop.houses += 1;
+      this.state.upgradedThisLanding = true;
+      const grade = prop.houses === 5 ? '五星酒店' : `第 ${prop.houses} 棟洋房`;
+      this.setToast(`${active.name} 使用「免費加建券」，於 ${tile.name} 免費升級${grade}！`, 'gold');
+      this.finishOrRepeatTurn(active);
+      return { ok: true };
+    }
+
+    this.finishOrRepeatTurn(active);
+    return { ok: true };
+  }
+
+  public skipBuild(playerId: string): { ok: boolean; error?: string } {
+    const active = this.getActivePlayer();
+    if (!active || active.id !== playerId || this.state.phase !== 'ACTION_REQUIRED') {
+      return { ok: false, error: '目前無需跳過加建' };
+    }
+    if (this.state.pendingAction?.type !== 'BUILD_OR_END') {
+      return { ok: false, error: '無效操作' };
+    }
+    this.clearAllTimers();
+    this.state.pendingAction = null;
+    this.setToast(`${active.name} 暫不加建洋房`, 'neutral');
+    this.finishOrRepeatTurn(active);
     return { ok: true };
   }
 
@@ -1468,10 +2952,10 @@ export class GameRoom {
 
   private sendToJail(player: PlayerState, message: string): void {
     this.clearAllTimers();
-    player.position = 10;
+    player.position = JAIL_TILE_ID;
+    player.lastTileId = null;
     player.inJail = true;
     player.jailTurns = 0;
-    this.state.consecutiveDoubles = 0;
     this.state.pendingAction = null;
     this.state.phase = 'END_TURN';
     this.state.turnExpiresAt = null;
@@ -1483,27 +2967,20 @@ export class GameRoom {
     }, 1100);
   }
 
-  private finishOrRepeatTurn(player: PlayerState): void {
+  private finishOrRepeatTurn(_player: PlayerState): void {
     this.clearAllTimers();
-    const rolledDoubles =
-      this.state.lastDice !== null &&
-      this.state.lastDice[0] === this.state.lastDice[1] &&
-      !player.inJail &&
-      this.state.consecutiveDoubles > 0;
-
-    if (rolledDoubles) {
-      this.setToast(`${player.name} 擲出雙骰，獲得額外擲骰機會！`, 'gold');
+    if (this.state.pendingExtraRoll) {
+      this.state.pendingExtraRoll = false;
       this.enterWaitingRoll();
       return;
     }
-
     this.state.phase = 'END_TURN';
     this.state.turnExpiresAt = null;
     this.broadcast();
 
     this.phaseTimer = setTimeout(() => {
       this.advanceToNextPlayer();
-    }, 750);
+    }, 1100);
   }
 
   private advanceToNextPlayer(): void {
@@ -1514,33 +2991,70 @@ export class GameRoom {
       this.state.winnerId = alive[0]?.id ?? null;
       this.state.turnExpiresAt = null;
       if (alive[0]) {
-        this.setToast(`恭喜 ${alive[0].name} 成為新一代香江大亨！`, 'gold');
+        this.setToast(`恭喜 ${alive[0].name} 成為新一代香港大亨！`, 'gold');
       }
       this.broadcast();
       return;
     }
 
     const totalPlayers = this.state.players.length;
-    let nextIdx = (this.state.currentTurnIndex + 1) % totalPlayers;
+    const prevIdx = this.state.currentTurnIndex;
+    let nextIdx = (prevIdx + 1) % totalPlayers;
     while (this.state.players[nextIdx].isBankrupt) {
       nextIdx = (nextIdx + 1) % totalPlayers;
     }
 
+    const completedFullRound = nextIdx <= prevIdx;
+
     this.state.currentTurnIndex = nextIdx;
     this.state.turnNumber += 1;
-    this.state.consecutiveDoubles = 0;
     this.state.pendingAction = null;
-    this.state.casinoUsedThisTurn = false;
-
-    // Phase 2: Update HK Stock Exchange prices at the end of every turn
-    const prevNewsId = this.state.lastMarketNews?.id;
-    this.tickStockMarket();
-    const newsTriggered = this.state.lastMarketNews?.id !== prevNewsId;
 
     const nextPlayer = this.state.players[nextIdx];
-    if (!newsTriggered) {
+
+    if (completedFullRound) {
+      // 1. Advance Calendar by 1 Day
+      this.state.dayNumber += 1;
+      this.state.weekNumber = Math.floor((this.state.dayNumber - 1) / 7) + 1;
+      this.state.dayOfWeek = ((this.state.dayNumber - 1) % 7) + 1;
+
+      // Clear expired insider tips
+      for (const p of this.state.players) {
+        if (p.insiderTip && p.insiderTip.targetDay < this.state.dayNumber) {
+          p.insiderTip = null;
+        }
+      }
+
+      const sched = getDayScheduleInfo(this.state.dayOfWeek);
+
+      // 2. Stock Market ticks daily across Mon-Fri
+      if (sched.isStockOpen) {
+        this.tickStockMarket();
+      }
+
+      // 3. Monday Pre-Market Payout (Week 2+ only) + Collective Market Open Phase
+      if (sched.isMondayMarketDay) {
+        const payoutToast = this.runWeeklyMondayPayout();
+        this.startMarketSession(payoutToast ?? undefined);
+        return;
+      }
+
+      // 4. Scheduled Saturday Auction Day
+      if (sched.isAuctionDay) {
+        this.startScheduledSaturdayAuction();
+        return;
+      }
+
+      // Broadcast Daily Banner Event
+      if (this.state.dayOfWeek === 7) {
+        this.setToast(`第 ${this.state.weekNumber} 週 · 星期日 — 週末休市日`, 'neutral');
+      } else {
+        this.setToast(`第 ${this.state.weekNumber} 週 · ${sched.dayLabel} — 港股走勢更新`, 'neutral');
+      }
+    } else {
       this.setToast(`輪到 ${nextPlayer.name} 的回合`, 'neutral');
     }
+
     this.enterWaitingRoll();
   }
 
@@ -1565,7 +3079,7 @@ export class GameRoom {
   }
 
   private calculateRent(tileId: number, diceTotal: number): number {
-    const tile = BOARD_TILES[tileId];
+    const tile = getTileById(tileId);
     const prop = this.state.properties[tileId];
     if (!tile || !prop) return 0;
 
@@ -1624,9 +3138,450 @@ export class GameRoom {
     this.onBroadcast(this.state.roomId, this.state);
   }
 
+  // =========================================================================
+  // GATED ADMIN / QA TESTING COMMANDS
+  // =========================================================================
+
+  public executeAdminCommand(
+    action: AdminActionType,
+    payload: Record<string, unknown> = {}
+  ): { ok: boolean; message?: string; error?: string } {
+    if (this.state.phase === 'LOBBY') {
+      return { ok: false, error: '請先開始遊戲再使用 QA 測試工具' };
+    }
+
+    switch (action) {
+      case 'FORCE_ROLL': {
+        const val = payload.roll;
+        if (val === null || val === undefined) {
+          this.state.forcedNextRoll = null;
+          this.broadcast();
+          return { ok: true, message: '已清除鎖定骰點' };
+        }
+        const n = Math.floor(Number(val));
+        if (!Number.isInteger(n) || n < 1 || n > 6) {
+          return { ok: false, error: '骰點必須為 1–6' };
+        }
+        this.state.forcedNextRoll = n;
+        this.broadcast();
+        return { ok: true, message: `下一次擲骰已鎖定為 ${n} 點` };
+      }
+
+      case 'TELEPORT': {
+        const targetId = String(payload.targetPlayerId ?? '');
+        const tileId = Number(payload.tileId);
+        const triggerLanding = Boolean(payload.triggerLanding);
+        const player = this.state.players.find((p) => p.id === targetId && !p.isBankrupt);
+        const tile = getTileById(tileId);
+        if (!player || !tile) return { ok: false, error: '找不到玩家或車站' };
+
+        this.clearAllTimers();
+        const from = player.position;
+        player.position = tile.id;
+        player.lastTileId = null;
+        player.inJail = false;
+        player.jailTurns = 0;
+        this.state.upgradedThisLanding = false;
+        this.state.pendingPathChoice = null;
+        this.state.pendingAction = null;
+        this.state.lastMove = {
+          id: randomId('mv'),
+          playerId: player.id,
+          from,
+          to: tile.id,
+          path: [tile.id],
+          movePath: [from, tile.id],
+          isInitialRoll: false,
+          passedGo: false,
+          dice: this.state.lastDice ?? 1,
+          timestamp: Date.now(),
+        };
+
+        if (triggerLanding) {
+          const pIdx = this.state.players.findIndex((p) => p.id === player.id);
+          if (pIdx !== -1) this.state.currentTurnIndex = pIdx;
+          this.resolveLanding(player, tile.id, this.state.lastDice ?? 3);
+        } else {
+          this.setToast(`[QA] 已將 ${player.name} 傳送至「${tile.name}」`, 'neutral');
+          this.broadcast();
+        }
+        return { ok: true, message: `已傳送 ${player.name} 至 ${tile.name}` };
+      }
+
+      case 'JUMP_CALENDAR': {
+        const mode = String(payload.mode ?? 'NEXT_DAY');
+        this.clearAllTimers();
+        this.state.auction = null;
+        this.state.marketSession = null;
+        this.state.pendingAction = null;
+        this.state.pendingPathChoice = null;
+
+        let targetDay = this.state.dayNumber + 1;
+        if (mode === 'NEXT_MONDAY') {
+          const delta = ((8 - this.state.dayOfWeek) % 7) || 7;
+          targetDay = this.state.dayNumber + delta;
+        } else if (mode === 'SATURDAY') {
+          const delta = ((6 - this.state.dayOfWeek + 7) % 7) || 7;
+          targetDay = this.state.dayNumber + delta;
+        } else if (mode === 'WEEKDAY') {
+          const nextDow = this.state.dayOfWeek >= 2 && this.state.dayOfWeek < 5 ? this.state.dayOfWeek + 1 : 2;
+          const delta = ((nextDow - this.state.dayOfWeek + 7) % 7) || 7;
+          targetDay = this.state.dayNumber + delta;
+        }
+
+        this.state.dayNumber = targetDay;
+        this.state.weekNumber = Math.floor((targetDay - 1) / 7) + 1;
+        this.state.dayOfWeek = ((targetDay - 1) % 7) + 1;
+
+        for (const p of this.state.players) {
+          if (p.insiderTip && p.insiderTip.targetDay < this.state.dayNumber) {
+            p.insiderTip = null;
+          }
+        }
+
+        const sched = getDayScheduleInfo(this.state.dayOfWeek);
+        if (sched.isStockOpen) {
+          this.tickStockMarket();
+        }
+        if (sched.isMondayMarketDay) {
+          const payoutToast = this.runWeeklyMondayPayout();
+          this.startMarketSession(payoutToast ?? undefined);
+          return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · 星期一（開市）` };
+        }
+        if (sched.isAuctionDay) {
+          this.startScheduledSaturdayAuction();
+          return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · 星期六（拍賣日）` };
+        }
+        this.setToast(`[QA] 已跳至第 ${this.state.weekNumber} 週 · ${sched.dayLabel}`, 'gold');
+        this.enterWaitingRoll();
+        return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · ${sched.dayLabel}` };
+      }
+
+      case 'TICK_STOCKS': {
+        this.tickStockMarket();
+        this.setToast('[QA] 已手動觸發一次港股日結更新', 'neutral');
+        this.broadcast();
+        return { ok: true, message: '港股已更新一個交易日' };
+      }
+
+      case 'NUDGE_STOCK': {
+        const code = String(payload.code ?? '');
+        const pct = Number(payload.pct ?? 0);
+        const def = HK_STOCKS.find((s) => s.code === code);
+        const st = this.state.stocks[code];
+        if (!def || !st || !Number.isFinite(pct) || pct === 0) {
+          return { ok: false, error: '無效的股票或漲跌幅' };
+        }
+        const prevClose = st.price;
+        st.previousPrice = prevClose;
+        let nextPrice = Math.round(prevClose * (1 + pct));
+        if (nextPrice === prevClose) nextPrice += pct > 0 ? 1 : -1;
+        nextPrice = Math.max(def.minPrice, Math.min(def.maxPrice, nextPrice));
+        const candle = buildCandle(
+          def,
+          prevClose,
+          nextPrice,
+          this.state.dayNumber,
+          this.state.weekNumber,
+          this.state.dayOfWeek
+        );
+        st.price = candle.close;
+        st.candles = [...(st.candles ?? []).slice(-23), candle];
+        st.history = st.candles.map((c) => c.close);
+        this.setToast(
+          `[QA] ${st.code} ${st.name} 調整 ${pct > 0 ? '+' : ''}${Math.round(pct * 100)}% → ${formatHKD(st.price)}`,
+          pct > 0 ? 'emerald' : 'crimson'
+        );
+        this.broadcast();
+        return { ok: true, message: `${st.code} → ${formatHKD(st.price)}` };
+      }
+
+      case 'GRANT_INSIDER_TIP': {
+        const targetId = String(payload.targetPlayerId ?? '');
+        const code = String(payload.code ?? HK_STOCKS[0].code);
+        const player = this.state.players.find((p) => p.id === targetId && !p.isBankrupt);
+        const st = this.state.stocks[code];
+        if (!player || !st) return { ok: false, error: '找不到玩家或股票' };
+        const target = getNextTradingDayTarget(this.state.dayNumber, this.state.dayOfWeek);
+        this.pendingSurgeStockCode = st.code;
+        this.pendingSurgeTargetDay = target.targetDay;
+        player.insiderTip = {
+          stockCode: st.code,
+          stockName: st.name,
+          targetDay: target.targetDay,
+        };
+        this.pushCardReveal({
+          recipientId: player.id,
+          recipientName: player.name,
+          recipientColor: player.color,
+          category: 'SKILL',
+          title: '內幕貼士',
+          description: `機密消息指 ${target.label} ${st.code} ${st.name} 將大幅抽升！`,
+          effectLabel: `鎖定 ${target.label} ${st.code}`,
+          tone: 'special',
+          iconKey: 'insider_tip',
+          savedToHand: false,
+          sourceLabel: 'QA 測試發放',
+          requiresConfirm: false,
+        });
+        this.setToast(`[QA] 已向 ${player.name} 發放 ${st.code} ${st.name} 內幕貼士`, 'gold');
+        this.broadcast();
+        return { ok: true, message: `已發放 ${st.code} 內幕貼士` };
+      }
+
+      case 'TRIGGER_CARD': {
+        const targetId = String(payload.targetPlayerId ?? '');
+        const kind = String(payload.kind ?? 'CHANCE');
+        const specificCardId = typeof payload.cardId === 'string' ? payload.cardId : null;
+        const applyEffect = payload.applyEffect !== undefined ? Boolean(payload.applyEffect) : true;
+        const player = this.state.players.find((p) => p.id === targetId && !p.isBankrupt);
+        if (!player) return { ok: false, error: '找不到玩家' };
+
+        const emitSkillCard = (itemType: SpecialItemType) => {
+          const def = SPECIAL_ITEMS[itemType];
+          const vis = this.mapSkillVisual(def.type);
+          if (applyEffect) {
+            if (itemType === 'INSIDER_TIP') {
+              const target = getNextTradingDayTarget(this.state.dayNumber, this.state.dayOfWeek);
+              const chosenStock = HK_STOCKS[Math.floor(Math.random() * HK_STOCKS.length)];
+              this.pendingSurgeStockCode = chosenStock.code;
+              this.pendingSurgeTargetDay = target.targetDay;
+              player.insiderTip = {
+                stockCode: chosenStock.code,
+                stockName: chosenStock.name,
+                targetDay: target.targetDay,
+              };
+            } else {
+              player.inventory.push({
+                id: randomId('item'),
+                type: def.type,
+                name: def.name,
+                description: def.description,
+              });
+            }
+          }
+          this.pushCardReveal({
+            recipientId: player.id,
+            recipientName: player.name,
+            recipientColor: player.color,
+            category: 'SKILL',
+            title: def.name,
+            description: def.description,
+            effectLabel: vis.effectLabel,
+            tone: 'special',
+            iconKey: vis.iconKey,
+            savedToHand: itemType !== 'INSIDER_TIP',
+            sourceLabel: applyEffect ? 'QA 測試發放' : 'QA 純預覽',
+            requiresConfirm: false,
+          });
+          return def.name;
+        };
+
+        const emitHkCard = (card: HKCard) => {
+          const vis = this.mapHkCardVisual(card);
+          if (applyEffect) {
+            if (card.cashDelta !== undefined) {
+              this.applyCashDelta(player.id, card.cashDelta, `${card.title} (QA)`);
+            } else if (card.goToJail) {
+              player.position = JAIL_TILE_ID;
+              player.lastTileId = null;
+              player.inJail = true;
+              player.jailTurns = 0;
+            } else if (card.moveTo !== undefined) {
+              player.position = card.moveTo;
+              player.lastTileId = null;
+            }
+          }
+          this.pushCardReveal({
+            recipientId: player.id,
+            recipientName: player.name,
+            recipientColor: player.color,
+            category: card.deck === 'chance' ? 'CHANCE' : 'FATE',
+            title: card.title,
+            description: card.description,
+            effectLabel: vis.effectLabel,
+            tone: vis.tone,
+            iconKey: vis.iconKey,
+            savedToHand: false,
+            sourceLabel: card.deck === 'chance' ? '機會格 (QA)' : '命運格 (QA)',
+            requiresConfirm: false,
+          });
+          return card.title;
+        };
+
+        if (specificCardId) {
+          if (specificCardId in SPECIAL_ITEMS) {
+            const title = emitSkillCard(specificCardId as SpecialItemType);
+            this.setToast(`[QA] 已向 ${player.name} 觸發技能卡「${title}」${applyEffect ? '' : '（純預覽）'}`, 'gold');
+            this.broadcast();
+            return { ok: true, message: `已觸發「${title}」` };
+          }
+          const found = HK_CARDS.find((c) => c.id === specificCardId);
+          if (!found) return { ok: false, error: '找不到指定卡牌' };
+          const title = emitHkCard(found);
+          this.setToast(`[QA] 已向 ${player.name} 觸發「${title}」${applyEffect ? '' : '（純預覽）'}`, 'gold');
+          this.broadcast();
+          return { ok: true, message: `已觸發「${title}」` };
+        }
+
+        if (kind === 'DOUBLE_QUEUE') {
+          const chPool = HK_CARDS.filter((c) => c.deck === 'chance');
+          emitHkCard(chPool[Math.floor(Math.random() * chPool.length)]);
+          emitSkillCard('INSIDER_TIP');
+          this.setToast(`[QA] 已為 ${player.name} 連續發送 2 張測試卡牌（FIFO 佇列）`, 'gold');
+        } else if (kind === 'FATE') {
+          const pool = HK_CARDS.filter((c) => c.deck === 'fate');
+          emitHkCard(pool[Math.floor(Math.random() * pool.length)]);
+          this.setToast(`[QA] 已為 ${player.name} 觸發命運卡展示`, 'gold');
+        } else if (kind === 'SKILL') {
+          emitSkillCard('INSIDER_TIP');
+          this.setToast(`[QA] 已為 ${player.name} 觸發技能卡展示`, 'gold');
+        } else {
+          const pool = HK_CARDS.filter((c) => c.deck === 'chance');
+          emitHkCard(pool[Math.floor(Math.random() * pool.length)]);
+          this.setToast(`[QA] 已為 ${player.name} 觸發機會卡展示`, 'gold');
+        }
+        this.broadcast();
+        return { ok: true, message: '已觸發卡牌展示' };
+      }
+
+      case 'SET_CASH': {
+        const targetId = String(payload.targetPlayerId ?? '');
+        const mode = String(payload.mode ?? 'ADD');
+        const amount = Math.round(Number(payload.amount ?? 0));
+        const player = this.state.players.find((p) => p.id === targetId && !p.isBankrupt);
+        if (!player || !Number.isFinite(amount)) return { ok: false, error: '無效的玩家或金額' };
+
+        if (mode === 'SET') {
+          const delta = amount - player.cash;
+          this.applyCashDelta(player.id, delta, '[QA] 設定現金');
+        } else {
+          this.applyCashDelta(player.id, amount, '[QA] 調整現金');
+        }
+        this.setToast(`[QA] ${player.name} 現金已更新為 ${formatHKD(player.cash)}`, 'gold');
+        this.broadcast();
+        return { ok: true, message: `${player.name} 現金 → ${formatHKD(player.cash)}` };
+      }
+
+      case 'EDIT_PROPERTY': {
+        const tileId = Number(payload.tileId);
+        const tile = getTileById(tileId);
+        if (!tile || (tile.type !== 'property' && tile.type !== 'utility')) {
+          return { ok: false, error: '此車站非可購置地產' };
+        }
+        const ownerId = payload.ownerId as string | null | undefined;
+        if (ownerId === null) {
+          delete this.state.properties[tileId];
+          this.setToast(`[QA] 「${tile.name}」已重設為無主官地`, 'neutral');
+          this.broadcast();
+          return { ok: true, message: `${tile.name} → 無主` };
+        }
+
+        const existing = this.state.properties[tileId];
+        const nextOwnerId = ownerId ?? existing?.ownerId;
+        if (!nextOwnerId) {
+          return { ok: false, error: '請先為該站指定業主' };
+        }
+        const owner = this.state.players.find((p) => p.id === nextOwnerId);
+        if (!owner) return { ok: false, error: '找不到指定業主' };
+
+        const nextHouses =
+          payload.houses !== undefined
+            ? Math.max(0, Math.min(5, Math.floor(Number(payload.houses))))
+            : existing?.houses ?? 0;
+        const nextMortgaged =
+          payload.mortgaged !== undefined ? Boolean(payload.mortgaged) : existing?.mortgaged ?? false;
+
+        this.state.properties[tileId] = {
+          tileId,
+          ownerId: nextOwnerId,
+          houses: tile.type === 'property' ? nextHouses : 0,
+          mortgaged: nextMortgaged,
+        };
+        this.setToast(
+          `[QA] 「${tile.name}」已設為 ${owner.name}（Lv.${nextHouses}${nextMortgaged ? ' · 已按揭' : ''}）`,
+          'gold'
+        );
+        this.broadcast();
+        return { ok: true, message: `${tile.name} 已更新` };
+      }
+
+      case 'FORCE_NEXT_TURN': {
+        this.advanceToNextPlayer();
+        return { ok: true, message: '已強制推進至下一位玩家' };
+      }
+
+      case 'TRIGGER_AUCTION': {
+        const mode = String(payload.mode ?? 'random');
+        if (mode === 'property') {
+          const tileId = Number(payload.tileId);
+          const tile = getTileById(tileId);
+          if (!tile || (tile.type !== 'property' && tile.type !== 'utility')) {
+            return { ok: false, error: '此車站不可拍賣' };
+          }
+          if (this.state.properties[tileId]) {
+            return { ok: false, error: `「${tile.name}」已有業主` };
+          }
+          this.startAuction(tileId);
+          return { ok: true, message: `已開始拍賣「${tile.name}」` };
+        }
+        if (mode === 'item') {
+          const itemType = String(payload.itemType ?? '') as SpecialItemType;
+          const def = SPECIAL_ITEMS[itemType];
+          if (!def) return { ok: false, error: '無效的拍賣項目' };
+          this.clearAllTimers();
+          this.state.pendingAction = null;
+          this.state.phase = 'AUCTION';
+          this.state.turnExpiresAt = null;
+          this.state.auction = {
+            id: randomId('auc'),
+            item: {
+              kind: 'special',
+              itemType: def.type,
+              name: def.name,
+              description: def.description,
+            },
+            isScheduledSaturday: false,
+            startingBid: def.baseBid,
+            currentBid: def.baseBid,
+            highestBidderId: null,
+            foldedPlayerIds: [],
+            expiresAt: Date.now() + AUCTION_DURATION_MS,
+            durationMs: AUCTION_DURATION_MS,
+            bids: [],
+          };
+          this.setToast(`[QA] 稀世珍品「${def.name}」開拍！（起拍 ${formatHKD(def.baseBid)}）`, 'gold');
+          this.armAuctionTimer();
+          this.broadcast();
+          this.scheduleBotAuctionDecisions();
+          return { ok: true, message: `已開始拍賣「${def.name}」` };
+        }
+        if (mode === 'antique') {
+          const antiqueId = payload.antiqueId ? String(payload.antiqueId) : undefined;
+          const forceTier = payload.forceTier ? (String(payload.forceTier) as AntiqueTier | 'RANDOM') : 'RANDOM';
+          const res = this.startAntiqueAuction(antiqueId, forceTier, false);
+          if (!res.ok) return { ok: false, error: res.error };
+          return { ok: true, message: `已開始古董拍賣「${res.name}」` };
+        }
+        this.startScheduledSaturdayAuction();
+        return { ok: true, message: '已觸發隨機拍賣' };
+      }
+
+      case 'END_AUCTION': {
+        if (this.state.phase !== 'AUCTION' || !this.state.auction) {
+          return { ok: false, error: '目前沒有進行中的拍賣' };
+        }
+        this.resolveAuction();
+        return { ok: true, message: '已強制結算當前拍賣' };
+      }
+
+      default:
+        return { ok: false, error: '未知的 QA 指令' };
+    }
+  }
+
   public destroy(): void {
     this.clearAllTimers();
-    if (this.casinoTimer) clearTimeout(this.casinoTimer);
     for (const t of this.lobbyDisconnectTimers.values()) {
       clearTimeout(t);
     }
