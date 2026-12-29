@@ -7,12 +7,13 @@ import {
   FastForward,
   Gavel,
   Sparkles,
+  Swords,
   Wrench,
   X,
 } from 'lucide-react';
-import { BOARD_TILES, HK_CARDS, formatHKD, getTileById } from '@shared/boardData';
+import { BOARD_TILES, DUEL_GAMES, HK_CARDS, formatHKD, getTileById } from '@shared/boardData';
 import { ANTIQUE_LOTS, HK_STOCKS, SPECIAL_ITEMS } from '@shared/phase2Data';
-import { AdminActionType, AntiqueTier, RoomState, SpecialItemType } from '@shared/types';
+import { AdminActionType, AntiqueTier, DuelGameId, RoomState, SpecialItemType } from '@shared/types';
 
 interface AdminPanelProps {
   open: boolean;
@@ -29,7 +30,7 @@ interface AdminPanelProps {
   onClose: () => void;
 }
 
-type AdminTab = 'move' | 'market' | 'auction' | 'cards' | 'assets';
+type AdminTab = 'move' | 'market' | 'auction' | 'cards' | 'assets' | 'duel';
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   open,
@@ -59,6 +60,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [selectedCardId, setSelectedCardId] = useState<string>(HK_CARDS[0]?.id ?? 'ch-1');
   const [applyCardEffect, setApplyCardEffect] = useState(true);
   const [assetTargetId, setAssetTargetId] = useState<string>(currentPlayerId ?? roomState.players[0]?.id ?? '');
+  const [duelGameId, setDuelGameId] = useState<DuelGameId | 'RANDOM'>('RANDOM');
+  const [duelStage, setDuelStage] = useState<'OFFER' | 'PENDING_RESPONSE' | 'ROULETTE' | 'PRACTICE' | 'PLAYING'>('OFFER');
+  const [duelAiBehavior, setDuelAiBehavior] = useState<'AUTO' | 'ACCEPT' | 'DECLINE'>('ACCEPT');
+  const [duelStake, setDuelStake] = useState<number>(800);
 
   const catalogCards = useMemo(() => {
     const hk = HK_CARDS.map((c) => ({
@@ -144,8 +149,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </button>
       </div>
 
-      {/* 5 Compact Tabs */}
-      <div className="grid grid-cols-5 gap-1 p-1.5 bg-[#04120F] border-b border-[#D4AF37]/20">
+      {/* 6 Compact Tabs */}
+      <div className="grid grid-cols-6 gap-1 p-1.5 bg-[#04120F] border-b border-[#D4AF37]/20">
         {(
           [
             { id: 'move', label: '移動', icon: Dices },
@@ -153,6 +158,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             { id: 'auction', label: '拍賣', icon: Gavel },
             { id: 'cards', label: '卡牌', icon: Sparkles },
             { id: 'assets', label: '地產', icon: Building2 },
+            { id: 'duel', label: '決鬥', icon: Swords },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
           <button
@@ -173,6 +179,106 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+        {/* ==================== TAB 6: TEST DUEL ==================== */}
+        {tab === 'duel' && (
+          <div className="space-y-2.5">
+            <div className="text-[11px] font-serif-hk font-bold text-[#FCEBB6]">
+              測試決鬥（8 款小遊戲）
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setDuelGameId('RANDOM')}
+                className={`col-span-2 px-2 py-1.5 rounded-lg border text-center transition-colors cursor-pointer ${
+                  duelGameId === 'RANDOM'
+                    ? 'bg-[#D4AF37]/25 border-[#D4AF37] text-[#FFF6DC]'
+                    : 'bg-[#04120F] border-white/10 text-[#F4EFE6]/75 hover:border-[#D4AF37]/45'
+                }`}
+              >
+                <div className="font-serif-hk font-bold text-[11px]">隨機轉盤（正式流程）</div>
+              </button>
+              {DUEL_GAMES.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => setDuelGameId(g.id)}
+                  className={`px-2 py-1.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                    duelGameId === g.id
+                      ? 'bg-[#D4AF37]/25 border-[#D4AF37] text-[#FFF6DC]'
+                      : 'bg-[#04120F] border-white/10 text-[#F4EFE6]/75 hover:border-[#D4AF37]/45'
+                  }`}
+                >
+                  <div className="font-serif-hk font-bold text-[11px]">{g.label}</div>
+                  <div className="text-[9.5px] text-[#D4AF37]/80">{g.cue}</div>
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <div className="text-[10px] text-[#F4EFE6]/60 mb-1">起始階段</div>
+                <select
+                  value={duelStage}
+                  onChange={(e) => setDuelStage(e.target.value as typeof duelStage)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-[#04120F] border border-[#D4AF37]/35 text-[#FAF7F0] text-[11px]"
+                >
+                  <option value="OFFER">OFFER（邀請）</option>
+                  <option value="PENDING_RESPONSE">PENDING（應戰/拒絕）</option>
+                  <option value="ROULETTE">ROULETTE（轉盤）</option>
+                  <option value="PRACTICE">PRACTICE（試玩）</option>
+                  <option value="PLAYING">PLAYING（正式）</option>
+                </select>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#F4EFE6]/60 mb-1">AI 回應</div>
+                <select
+                  value={duelAiBehavior}
+                  onChange={(e) => setDuelAiBehavior(e.target.value as typeof duelAiBehavior)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-[#04120F] border border-[#D4AF37]/35 text-[#FAF7F0] text-[11px]"
+                >
+                  <option value="ACCEPT">必定應戰</option>
+                  <option value="DECLINE">必定拒絕</option>
+                  <option value="AUTO">自動隨機</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {[0, 300, 800, 1500].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => setDuelStake(amt)}
+                  className={`flex-1 py-1 rounded-lg border text-[10.5px] font-sans-ui tabular-nums font-bold cursor-pointer ${
+                    duelStake === amt
+                      ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
+                      : 'bg-[#04120F] text-[#FCEBB6]/80 border-[#D4AF37]/30'
+                  }`}
+                >
+                  {amt === 0 ? '榮譽' : `$${amt}`}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                onExecute('START_DUEL', {
+                  challengerId: currentPlayerId ?? roomState.players[0]?.id,
+                  gameId: duelGameId,
+                  startStage: duelStage,
+                  aiBehavior: duelAiBehavior,
+                  stake: duelStake,
+                });
+                onClose();
+              }}
+              className="w-full py-2 rounded-lg bg-gradient-to-r from-[#E8C663] to-[#B38928] text-[#14100A] font-serif-hk font-black text-xs tracking-wider cursor-pointer hover:brightness-110"
+            >
+              啟動決鬥
+            </button>
+          </div>
+        )}
+
         {/* ==================== TAB 1: MOVE / DICE ==================== */}
         {tab === 'move' && (
           <>
@@ -750,7 +856,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 ))}
               </div>
 
-              {/* Building Level Buttons Lv.0 - Lv.5 + Mortgage */}
+              {/* Building Level Buttons Lv.0 - Lv.5 + Return to Bank */}
               {selectedTile?.type === 'property' && (
                 <>
                   <div className="grid grid-cols-6 gap-1">
@@ -781,12 +887,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     onClick={() =>
                       onExecute('EDIT_PROPERTY', {
                         tileId: selectedTileId,
-                        mortgaged: !selectedProp?.mortgaged,
+                        ownerId: null,
                       })
                     }
-                    className="w-full py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/12 disabled:opacity-35 border border-[#D4AF37]/30 text-[11px] font-bold text-[#FCEBB6] cursor-pointer"
+                    className="w-full py-1.5 rounded-lg bg-[#991B1B]/40 hover:bg-[#991B1B]/65 disabled:opacity-35 border border-[#F87171]/40 text-[11px] font-bold text-[#FECACA] cursor-pointer"
                   >
-                    {selectedProp?.mortgaged ? '解除按揭' : '切換為按揭狀態'}
+                    歸還銀行
                   </button>
                 </>
               )}

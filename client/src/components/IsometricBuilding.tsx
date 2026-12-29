@@ -5,7 +5,6 @@ interface IsometricBuildingProps {
   houses: number; // 0 = empty land flag, 1..4 = escalating buildings, 5 = hotel skyscraper
   ownerColor: string;
   ownerInitial: string;
-  mortgaged?: boolean;
   compact?: boolean; // overview LOD mode
 }
 
@@ -17,12 +16,10 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
   houses,
   ownerColor,
   ownerInitial,
-  mortgaged = false,
   compact = false,
 }) => {
-  const fillColor = mortgaged ? '#64748B' : ownerColor;
-  const strokeDash = mortgaged ? '2 1.5' : undefined;
-  const opacity = mortgaged ? 0.65 : 1;
+  const fillColor = ownerColor;
+  const opacity = 1;
 
   // Level 0: Owner flag/pin
   if (houses === 0) {
@@ -50,7 +47,6 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
             fill={fillColor}
             stroke="#FFF3C4"
             strokeWidth="0.9"
-            strokeDasharray={strokeDash}
           />
           {!compact && (
             <text
@@ -62,7 +58,7 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
               fontWeight="800"
               fontFamily="'Noto Serif TC', sans-serif"
             >
-              {mortgaged ? '押' : ownerInitial}
+              {ownerInitial}
             </text>
           )}
         </svg>
@@ -95,7 +91,6 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
           fill={fillColor}
           stroke="rgba(5,16,12,0.8)"
           strokeWidth="0.7"
-          strokeDasharray={strokeDash}
         />
         {/* Right shaded face */}
         <polygon
@@ -103,7 +98,6 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
           fill={fillColor}
           stroke="rgba(5,16,12,0.8)"
           strokeWidth="0.7"
-          strokeDasharray={strokeDash}
         />
         <polygon points={rightPts} fill="rgba(0,0,0,0.34)" />
 
@@ -113,13 +107,11 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
           fill={opts?.goldRoof ? '#F6D77E' : fillColor}
           stroke="#FCEBB6"
           strokeWidth="0.8"
-          strokeDasharray={strokeDash}
         />
         {!opts?.goldRoof && <polygon points={topPts} fill="rgba(255,255,255,0.28)" />}
 
         {/* Illuminated gold windows */}
-        {!mortgaged &&
-          winCount > 0 &&
+        {winCount > 0 &&
           Array.from({ length: winCount }).map((_, idx) => {
             const wy = topY + d + 2.2 + idx * 3.1;
             if (wy + 1.4 > baseY + d - 1) return null;
@@ -155,7 +147,7 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
   const isHotel = houses >= 5;
   const svgW = compact ? (isHotel ? 18 : 15) : isHotel ? 28 : 24;
   const svgH = compact ? (isHotel ? 24 : 18) : isHotel ? 34 : 26;
-  const levelLabel = mortgaged ? '押' : isHotel ? '酒店' : `L${houses}`;
+  const levelLabel = isHotel ? '酒店' : `L${houses}`;
 
   return (
     <motion.div
@@ -170,7 +162,7 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
         viewBox="0 0 32 38"
         className="overflow-visible"
         style={{
-          filter: isHotel && !mortgaged
+          filter: isHotel
             ? 'drop-shadow(0 0 5px rgba(246,215,126,0.95)) drop-shadow(0 2px 3px rgba(0,0,0,0.85))'
             : 'drop-shadow(0 2px 2.5px rgba(0,0,0,0.85))',
         }}
@@ -210,9 +202,7 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
         {houses >= 5 && (
           <>
             {/* Warm golden halo behind skyscraper */}
-            {!mortgaged && (
-              <circle cx="16" cy="18" r="13" fill="rgba(246,215,126,0.2)" />
-            )}
+            <circle cx="16" cy="18" r="13" fill="rgba(246,215,126,0.2)" />
             {renderPrism(9.5, 31.5, 4.6, 2.1, 15, { windows: 3, key: 'h-l' })}
             {renderPrism(22.5, 31.5, 4.6, 2.1, 15, { windows: 3, key: 'h-r' })}
             {renderPrism(16, 32.5, 7.2, 3.4, 24.5, { goldRoof: true, windows: 6, key: 'h-main' })}
@@ -233,11 +223,9 @@ export const IsometricBuilding: React.FC<IsometricBuildingProps> = ({
       {!compact && (
         <span
           className={`-mt-1.5 px-1 py-[0.5px] rounded text-[7px] font-sans-ui tabular-nums font-black leading-none tracking-tight shadow-sm ${
-            mortgaged
-              ? 'bg-slate-800/95 text-slate-300 border border-slate-400/60'
-              : isHotel
-                ? 'bg-gradient-to-r from-[#D4AF37] to-[#FCEBB6] text-[#14100A] border border-[#FFF8DC]'
-                : 'bg-[#041411]/95 text-[#FCEBB6] border border-[#D4AF37]/75'
+            isHotel
+              ? 'bg-gradient-to-r from-[#D4AF37] to-[#FCEBB6] text-[#14100A] border border-[#FFF8DC]'
+              : 'bg-[#041411]/95 text-[#FCEBB6] border border-[#D4AF37]/75'
           }`}
         >
           {levelLabel}

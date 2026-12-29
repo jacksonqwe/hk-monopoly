@@ -58,17 +58,36 @@ function buildOctilinearPath(x1: number, y1: number, x2: number, y2: number): st
   }
 }
 
+// Custom curved paths for dashed connectors that would otherwise look stark
+function buildCustomEdgePath(fromId: number, toId: number, x1: number, y1: number, x2: number, y2: number): string | null {
+  const pair = fromId < toId ? `${fromId}-${toId}` : `${toId}-${fromId}`;
+  // 荃灣 (31) ↔ 屯門 (59): gentle arc across open NW corridor clear of 兆康/博覽館
+  if (pair === '31-59') {
+    return `M ${x1} ${y1} Q 340 385 ${x2} ${y2}`;
+  }
+  // 堅尼地城 (3) ↔ 太平山頂 (98): outer-west curve clear of 香港大學 & right-side Peak label
+  if (pair === '3-98') {
+    return `M ${x1} ${y1} Q 615 1445 ${x2} ${y2}`;
+  }
+  // 太平山頂 (98) ↔ 海怡半島 (96): clean short curve into South Horizons
+  if (pair === '96-98') {
+    return `M ${x1} ${y1} Q 855 1575 ${x2} ${y2}`;
+  }
+  return null;
+}
+
 export function buildNetworkEdges(): RenderedNetworkEdge[] {
   const edges: RenderedNetworkEdge[] = [];
   for (const e of NETWORK_EDGES) {
     const a = getTileById(e.fromId);
     const b = getTileById(e.toId);
     if (!a || !b) continue;
+    const customD = buildCustomEdgePath(e.fromId, e.toId, a.x, a.y, b.x, b.y);
     edges.push({
       id: e.id,
       fromId: e.fromId,
       toId: e.toId,
-      d: buildOctilinearPath(a.x, a.y, b.x, b.y),
+      d: customD ?? buildOctilinearPath(a.x, a.y, b.x, b.y),
       lineCode: e.lineCode,
     });
   }

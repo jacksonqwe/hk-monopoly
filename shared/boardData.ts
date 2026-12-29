@@ -2,16 +2,60 @@ import { HKCard, PawnPreset, PropertyColorGroup, RoomState } from './types';
 import { BOARD_TILES } from './mtrNetwork';
 export {
   BOARD_TILES,
+  FULL_GROUP_RENT_MULTIPLIER,
   HK_MAP_VIEWBOX,
   JAIL_TILE_ID,
   LINE_SEQUENCES,
   MTR_LINE_META,
   NETWORK_EDGES,
+  PASSING_TOLL_RATIO,
+  RESALE_RATIO,
   SALARY_STEP_MILESTONE,
   START_TILE_ID,
+  getFullGroupBaseRent,
+  getPassingTollAmount,
+  getPropertyRent,
+  getPropertyResaleValue,
   getTileById,
+  getWeeklyPropertyIncome,
+  isRemoteStation,
   resolveEdgeLineCode,
 } from './mtrNetwork';
+
+export {
+  MASCOT_COLORS,
+  MASCOT_PRESETS,
+  getFallbackMascotId,
+  getMascotLabel,
+  isValidAccentColor,
+  isValidMascotId,
+  normalizeAccentColor,
+  pickAvailableMascotCombo,
+  resolvePlayerMascotId,
+} from './mascots';
+export type { MascotColorSwatch, MascotId, MascotPreset } from './mascots';
+
+export {
+  DUEL_GAMES,
+  DUEL_ROULETTE_DURATION_MS,
+  DUEL_ROULETTE_LOCK_MS,
+  DUEL_STAKE_PRESETS,
+  FISH_PRAWN_CRAB_SYMBOLS,
+  MEMORY_ICONS,
+  clampDuelStake,
+  isValidDuelGameId,
+} from './duel';
+export type {
+  DuelGameId,
+  DuelGameMeta,
+  DuelMiniCandle,
+  DuelPublicData,
+  DuelStage,
+  DuelState,
+  FishPrawnCrabSymbol,
+  MemoryIconId,
+  RpsChoice,
+} from './duel';
 
 export const COLOR_GROUP_HEX: Record<PropertyColorGroup, string> = {
   central_core: '#2563EB',
@@ -84,7 +128,16 @@ export const STARTING_CASH = 15000;
 export const WEEKLY_SALARY = 2000;
 export const GO_SALARY = WEEKLY_SALARY;
 export const JAIL_BAIL = 500;
-export const TURN_DURATION_MS = 30000;
+export const TURN_DURATION_MS = 75000;
+export const TARGET_BASE_REWARD = 1200;
+export const TARGET_DAILY_ROLLOVER = 300;
+export const TARGET_MAX_REWARD = 3000;
+export const TARGET_STARS_TO_WIN = 5;
+export const STAR_FIRST_SPAWN_DAY = 8; // W2·星期一 (Day 8)
+export const STAR_RESPAWN_COOLDOWN_DAYS = 4;
+export const TARGET_MIN_BFS_DISTANCE = 8;
+export const STAR_MIN_PREV_DISTANCE = 8;
+export const OBJECTIVE_SEPARATION_DISTANCE = 6;
 
 export const HK_CARDS: HKCard[] = [
   {
@@ -102,13 +155,6 @@ export const HK_CARDS: HKCard[] = [
     cashDelta: 500,
   },
   {
-    id: 'ch-3',
-    deck: 'chance',
-    title: '機場快綫直達香港站',
-    description: '乘搭機場快綫直達香港站（中環核心樞紐）',
-    moveTo: 2,
-  },
-  {
     id: 'ch-4',
     deck: 'chance',
     title: '藍籌股派息',
@@ -119,7 +165,7 @@ export const HK_CARDS: HKCard[] = [
     id: 'ch-5',
     deck: 'chance',
     title: '物業收租紅利',
-    description: '每幅未按揭物業派發 $150（最低 $300，最高 $1,500）',
+    description: '每幅物業派發 $150（最低 $300，最高 $1,500）',
     customEffect: 'RENT_BONUS',
   },
   {
@@ -308,9 +354,6 @@ export function getBuildEligibility(
 
   if (!playerId || !prop || prop.ownerId !== playerId) {
     return { canBuild: false, reason: '非你持有之物業', ownedInGroup, totalInGroup, cost, nextLevelLabel };
-  }
-  if (prop.mortgaged) {
-    return { canBuild: false, reason: '已按揭', ownedInGroup, totalInGroup, cost, nextLevelLabel };
   }
   if (prop.houses >= 5) {
     return { canBuild: false, reason: '已達最高級', ownedInGroup, totalInGroup, cost, nextLevelLabel };

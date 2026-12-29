@@ -5,14 +5,34 @@ import {
   JAIL_BAIL,
   JAIL_TILE_ID,
   MTR_LINE_META,
+  OBJECTIVE_SEPARATION_DISTANCE,
   PAWN_PRESETS,
   STARTING_CASH,
   START_TILE_ID,
+  STAR_FIRST_SPAWN_DAY,
+  STAR_MIN_PREV_DISTANCE,
+  STAR_RESPAWN_COOLDOWN_DAYS,
+  TARGET_BASE_REWARD,
+  TARGET_DAILY_ROLLOVER,
+  TARGET_MAX_REWARD,
+  TARGET_MIN_BFS_DISTANCE,
+  TARGET_STARS_TO_WIN,
   TURN_DURATION_MS,
   WEEKLY_SALARY,
   formatHKD,
+  getFullGroupBaseRent,
+  getPassingTollAmount,
+  getPropertyRent,
+  getPropertyResaleValue,
   getTileById,
+  getWeeklyPropertyIncome,
+  isRemoteStation,
+  isValidDuelGameId,
+  isValidMascotId,
+  normalizeAccentColor,
+  pickAvailableMascotCombo,
   resolveEdgeLineCode,
+  resolvePlayerMascotId,
 } from '../../shared/boardData';
 import {
   ANTIQUE_APPRAISER_NOTES,
@@ -21,10 +41,14 @@ import {
   ANTIQUE_TIER_CONFIG,
   ANTIQUE_TIER_LABELS,
   AUCTION_DURATION_MS,
+  CASH_BANNER_DURATION_MS,
   CHANCE_RARE_WEIGHTS,
+  DAY_NAMES_HK,
+  DAY_TRANSITION_PAUSE_MS,
   HK_STOCKS,
   MARKET_NEWS_POOL,
   MARKET_SESSION_DURATION_MS,
+  MONDAY_PAYOUT_DISPLAY_MS,
   SPECIAL_ITEMS,
   WEEKLY_DIVIDEND_RATE,
   buildCandle,
@@ -32,6 +56,7 @@ import {
   getDayScheduleInfo,
   getNextTradingDayTarget,
 } from '../../shared/phase2Data';
+import { DuelController } from './duelController';
 import {
   AdminActionType,
   AntiqueClue,
@@ -39,7 +64,9 @@ import {
   AntiqueTier,
   AuctionItem,
   CardRevealPayload,
+  CashBannerEvent,
   CashDeltaEvent,
+  DuelGameId,
   HKCard,
   LandingFeedbackPayload,
   PawnEmblem,
@@ -75,6 +102,23 @@ export class GameRoom {
   private auctionTimer: ReturnType<typeof setTimeout> | null = null;
   private botAuctionTimer: ReturnType<typeof setTimeout> | null = null;
   private marketSessionTimer: ReturnType<typeof setTimeout> | null = null;
+  private debtTimer: ReturnType<typeof setTimeout> | null = null;
+  private dayTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+  private cashBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  public duelController: DuelController;
+  private duelUsedThisTurn = false;
+  private declinedOpponentIdsThisTurn = new Set<string>();
+  private pendingDuelResume: {
+    playerId: string;
+    tileId: number;
+    remainingSteps: number;
+    dice: number;
+    prevTileId: number | null;
+    isFinalStep: boolean;
+  } | null = null;
+  private cashBannerByPlayer = new Map<string, CashBannerEvent>();
+  private publicCashBanner: CashBannerEvent | null = null;
+  private moveAccumulatedTolls = new Map<string, { amount: number; stations: string[] }>();
   private marketAiSettled = false;
   private lastWeeklyPayoutWeek = 1;
   private lobbyDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -94,7 +138,14 @@ export class GameRoom {
 
   constructor(
     roomId: string,
-    hostPlayer: { id: string; name: string; emblem: PawnEmblem; socketId: string },
+    hostPlayer: {
+      id: string;
+      name: string;
+      emblem: PawnEmblem;
+      mascotId?: unknown;
+      accentColor?: unknown;
+      socketId: string;
+    },
     onBroadcast: (roomId: string, state: RoomState) => void,
     turnDurationMs: number = TURN_DURATION_MS,
     onRoomEmpty?: (roomId: string) => void
@@ -102,6 +153,10 @@ export class GameRoom {
     this.onBroadcast = onBroadcast;
     this.onRoomEmpty = onRoomEmpty;
     const preset = PAWN_PRESETS.find((p) => p.id === hostPlayer.emblem) ?? PAWN_PRESETS[0];
+    const mascotCombo = pickAvailableMascotCombo([], {
+      mascotId: hostPlayer.mascotId,
+      accentColor: hostPlayer.accentColor ?? preset.color,
+    });
 
     this.state = {
       roomId,
@@ -112,7 +167,8 @@ export class GameRoom {
           id: hostPlayer.id,
           name: hostPlayer.name.trim() || '地產大亨 1',
           emblem: preset.id,
-          color: preset.color,
+          color: mascotCombo.accentColor,
+          mascotId: mascotCombo.mascotId,
           cash: STARTING_CASH,
           position: START_TILE_ID,
           lastTileId: null,
@@ -125,6 +181,7 @@ export class GameRoom {
           connected: true,
           seatIndex: 0,
           holdings: {},
+          stars: 0,
           inventory: [],
           insiderTip: null,
         },
@@ -137,8 +194,11 @@ export class GameRoom {
       turnDurationMs,
       pendingAction: null,
       pendingPathChoice: null,
+      pendingDebt: null,
       upgradedThisLanding: false,
       winnerId: null,
+      winReason: null,
+      targetStarsToWin: TARGET_STARS_TO_WIN,
       lastMove: null,
       lastToast: null,
       recentDeltas: [],
@@ -152,12 +212,64 @@ export class GameRoom {
       lastAuctionOutcome: null,
       stocks: createInitialStocks(),
       lastMarketNews: null,
+      stockFlashes: [],
       marketSession: null,
       // Daily Calendar
       dayNumber: 1,
       weekNumber: 1,
       dayOfWeek: 1,
+      dayTransition: null,
+      starStation: null,
+      starRespawnDay: STAR_FIRST_SPAWN_DAY,
+      lastStarTileId: null,
+      targetStation: null,
+      activeDuel: null,
     };
+
+    this.duelController = new DuelController({
+      getPlayer: (pid) => this.state.players.find((p) => p.id === pid),
+      onBroadcast: () => this.broadcast(),
+      onTransferCash: (winnerId, loserId, amount, tileId) => {
+        const w = this.state.players.find((p) => p.id === winnerId);
+        const l = this.state.players.find((p) => p.id === loserId);
+        if (!w || !l || amount <= 0) return;
+        this.applyCashDelta(loserId, -amount, `決鬥敗於 ${w.name}`, tileId);
+        this.applyCashDelta(winnerId, amount, `決鬥勝 ${l.name}`, tileId);
+      },
+      onDuelConcluded: (reason, declinedOpponentId) => {
+        if (reason === 'DECLINED' && declinedOpponentId) {
+          this.declinedOpponentIdsThisTurn.add(declinedOpponentId);
+        }
+        if (reason === 'FINISHED') {
+          this.duelUsedThisTurn = true;
+        }
+        const resume = this.pendingDuelResume;
+        this.pendingDuelResume = null;
+        if (!resume) return;
+        const mover = this.state.players.find((p) => p.id === resume.playerId && !p.isBankrupt);
+        if (!mover) {
+          this.advanceToNextPlayer();
+          return;
+        }
+        if (resume.remainingSteps > 0) {
+          this.stepAlongGraph(
+            mover,
+            resume.remainingSteps,
+            resume.dice,
+            [],
+            false,
+            resume.prevTileId
+          );
+        } else {
+          this.finishMoveSettlement(mover, resume.tileId, resume.dice);
+        }
+      },
+    });
+
+    this.state.starStation = null;
+    this.state.starRespawnDay = STAR_FIRST_SPAWN_DAY;
+    this.state.lastStarTileId = null;
+    this.state.targetStation = this.pickNextTargetStation(undefined, false, undefined);
 
     this.socketByPlayerId.set(hostPlayer.id, hostPlayer.socketId);
   }
@@ -169,7 +281,14 @@ export class GameRoom {
     return undefined;
   }
 
-  public addPlayer(player: { id: string; name: string; emblem?: PawnEmblem; socketId: string }): { ok: boolean; error?: string } {
+  public addPlayer(player: {
+    id: string;
+    name: string;
+    emblem?: PawnEmblem;
+    mascotId?: unknown;
+    accentColor?: unknown;
+    socketId: string;
+  }): { ok: boolean; error?: string } {
     if (this.state.phase !== 'LOBBY') {
       return { ok: false, error: '遊戲經已開始，無法加入新玩家' };
     }
@@ -182,12 +301,17 @@ export class GameRoom {
       (player.emblem && !usedEmblems.has(player.emblem)
         ? PAWN_PRESETS.find((p) => p.id === player.emblem)
         : PAWN_PRESETS.find((p) => !usedEmblems.has(p.id))) ?? PAWN_PRESETS[this.state.players.length % 4];
+    const mascotCombo = pickAvailableMascotCombo(this.state.players, {
+      mascotId: player.mascotId,
+      accentColor: player.accentColor,
+    });
 
     const newPlayer: PlayerState = {
       id: player.id,
       name: player.name.trim() || `地產大亨 ${this.state.players.length + 1}`,
       emblem: chosenPreset.id,
-      color: chosenPreset.color,
+      color: mascotCombo.accentColor,
+      mascotId: mascotCombo.mascotId,
       cash: STARTING_CASH,
       position: START_TILE_ID,
       lastTileId: null,
@@ -200,6 +324,7 @@ export class GameRoom {
       connected: true,
       seatIndex: this.state.players.length,
       holdings: {},
+      stars: 0,
       inventory: [],
       insiderTip: null,
     };
@@ -226,12 +351,14 @@ export class GameRoom {
     const preset = PAWN_PRESETS.find((p) => !usedEmblems.has(p.id)) ?? PAWN_PRESETS[0];
     const usedNames = new Set(this.state.players.map((p) => p.name));
     const botName = BOT_NAMES.find((n) => !usedNames.has(n)) ?? `香港AI ${this.state.players.length + 1}`;
+    const mascotCombo = pickAvailableMascotCombo(this.state.players);
 
     const bot: PlayerState = {
       id: randomId('bot'),
       name: botName,
       emblem: preset.id,
-      color: preset.color,
+      color: mascotCombo.accentColor,
+      mascotId: mascotCombo.mascotId,
       cash: STARTING_CASH,
       position: START_TILE_ID,
       lastTileId: null,
@@ -244,6 +371,7 @@ export class GameRoom {
       connected: true,
       seatIndex: this.state.players.length,
       holdings: {},
+      stars: 0,
       inventory: [],
       insiderTip: null,
     };
@@ -344,6 +472,7 @@ export class GameRoom {
       this.state.pendingAction = null;
       this.state.phase = 'GAME_OVER';
       this.state.winnerId = alive[0]?.id ?? null;
+      this.state.winReason = 'BANKRUPTCY';
       this.state.turnExpiresAt = null;
       if (alive[0]) {
         this.setToast(`恭喜 ${alive[0].name} 成為新一代香港大亨！`, 'gold');
@@ -438,8 +567,59 @@ export class GameRoom {
     const preset = PAWN_PRESETS.find((p) => p.id === emblem);
     if (!preset) return;
     player.emblem = preset.id;
-    player.color = preset.color;
     this.broadcast();
+  }
+
+  public selectMascot(
+    requesterId: string,
+    options: { targetPlayerId?: string; mascotId?: unknown; accentColor?: unknown }
+  ): { ok: boolean; error?: string } {
+    if (this.state.phase !== 'LOBBY') {
+      return { ok: false, error: '遊戲已開始，無法更改外觀' };
+    }
+    const targetId =
+      typeof options.targetPlayerId === 'string' && options.targetPlayerId.trim().length > 0
+        ? options.targetPlayerId.trim()
+        : requesterId;
+    const target = this.state.players.find((p) => p.id === targetId);
+    if (!target) {
+      return { ok: false, error: '找不到玩家' };
+    }
+    if (target.id !== requesterId) {
+      if (requesterId !== this.state.hostId || !target.isBot) {
+        return { ok: false, error: '無權修改其他玩家外觀' };
+      }
+    }
+
+    let changed = false;
+
+    if (options.mascotId !== undefined) {
+      if (!isValidMascotId(options.mascotId)) {
+        return { ok: false, error: '無效大亨外觀' };
+      }
+      target.mascotId = options.mascotId;
+      changed = true;
+    }
+
+    if (options.accentColor !== undefined) {
+      const normalized = normalizeAccentColor(options.accentColor);
+      if (!normalized) {
+        return { ok: false, error: '無效配色' };
+      }
+      const takenByOther = this.state.players.some(
+        (p) => p.id !== target.id && normalizeAccentColor(p.color) === normalized
+      );
+      if (takenByOther) {
+        return { ok: false, error: '此配色已被其他玩家選用' };
+      }
+      target.color = normalized;
+      changed = true;
+    }
+
+    if (changed) {
+      this.broadcast();
+    }
+    return { ok: true };
   }
 
   public hasValidSession(playerId: string): boolean {
@@ -558,6 +738,8 @@ export class GameRoom {
     this.state.properties = {};
     this.state.lastDice = null;
     this.state.winnerId = null;
+    this.state.winReason = null;
+    this.state.targetStarsToWin = TARGET_STARS_TO_WIN;
     this.state.lastMove = null;
     this.state.recentDeltas = [];
     this.state.recentCardReveals = [];
@@ -569,9 +751,18 @@ export class GameRoom {
     this.state.lastMarketNews = null;
     this.state.marketSession = null;
     this.state.upgradedThisLanding = false;
+    this.duelController.reset();
+    this.pendingDuelResume = null;
+    this.duelUsedThisTurn = false;
+    this.declinedOpponentIdsThisTurn.clear();
+    this.duelController.qaAiOverride = 'AUTO';
     this.state.dayNumber = 1;
     this.state.weekNumber = 1;
     this.state.dayOfWeek = 1;
+    this.state.starStation = null;
+    this.state.starRespawnDay = STAR_FIRST_SPAWN_DAY;
+    this.state.lastStarTileId = null;
+    this.state.targetStation = this.pickNextTargetStation(undefined, false, undefined);
     this.lastWeeklyPayoutWeek = 1;
     this.pendingSurgeStockCode = null;
     this.pendingSurgeTargetDay = null;
@@ -582,6 +773,7 @@ export class GameRoom {
       p.lastTileId = null;
       p.stepsTowardSalary = 0;
       p.holdings = {};
+      p.stars = 0;
       p.inventory = [];
       p.insiderTip = null;
     }
@@ -686,7 +878,11 @@ export class GameRoom {
     }
 
     if (this.state.phase === 'CHOOSING_PATH' && this.state.pendingPathChoice) {
-      const chosen = this.pickSmartBranch(player, this.state.pendingPathChoice.options);
+      const chosen = this.pickSmartBranch(
+        player,
+        this.state.pendingPathChoice.options,
+        this.state.pendingPathChoice.remainingSteps
+      );
       this.choosePath(player.id, chosen);
       return;
     }
@@ -757,36 +953,577 @@ export class GameRoom {
     this.scheduleAutoActionIfNeeded();
   }
 
-  private runWeeklyMondayPayout(): string | null {
+  private computeBfsDistances(startTileId: number): Map<number, number> {
+    const dist = new Map<number, number>();
+    dist.set(startTileId, 0);
+    const queue: number[] = [startTileId];
+    let head = 0;
+    while (head < queue.length) {
+      const cur = queue[head++];
+      const d = dist.get(cur) ?? 0;
+      const tile = getTileById(cur);
+      if (!tile) continue;
+      for (const nxt of tile.neighbors) {
+        if (!dist.has(nxt)) {
+          dist.set(nxt, d + 1);
+          queue.push(nxt);
+        }
+      }
+    }
+    return dist;
+  }
+
+  private pickFromDistFiltered<T extends { id: number; zone: string }>(
+    candidates: T[],
+    excludeTileId?: number,
+    avoidOtherTileId?: number,
+    minPrevDist: number = STAR_MIN_PREV_DISTANCE,
+    minOtherDist: number = OBJECTIVE_SEPARATION_DISTANCE
+  ): T | null {
+    if (candidates.length === 0) return null;
+    const prevDistMap = excludeTileId !== undefined ? this.computeBfsDistances(excludeTileId) : null;
+    const otherDistMap = avoidOtherTileId !== undefined ? this.computeBfsDistances(avoidOtherTileId) : null;
+    const prevZone = excludeTileId !== undefined ? getTileById(excludeTileId)?.zone : undefined;
+
+    const okOther = (t: T) =>
+      !otherDistMap || (otherDistMap.get(t.id) ?? 99) >= minOtherDist;
+    const okPrev = (t: T, minD: number) =>
+      !prevDistMap || (prevDistMap.get(t.id) ?? 99) >= minD;
+
+    const buckets: T[][] = [
+      // 1. Different region + full prev distance + full objective separation
+      candidates.filter((t) => (!prevZone || t.zone !== prevZone) && okPrev(t, minPrevDist) && okOther(t)),
+      // 2. Full prev distance + full objective separation
+      candidates.filter((t) => okPrev(t, minPrevDist) && okOther(t)),
+      // 3. Relaxed prev distance (>= 6) + full objective separation
+      candidates.filter((t) => okPrev(t, 6) && okOther(t)),
+      // 4. Objective separation only
+      candidates.filter((t) => okOther(t)),
+      // 5. Fallback to any candidate in tier
+      candidates,
+    ];
+
+    for (const bucket of buckets) {
+      if (bucket.length > 0) {
+        return bucket[Math.floor(Math.random() * bucket.length)];
+      }
+    }
+    return null;
+  }
+
+  private checkAndSpawnStarForDay(): string | undefined {
+    if (
+      !this.state.starStation &&
+      this.state.starRespawnDay != null &&
+      this.state.dayNumber >= this.state.starRespawnDay
+    ) {
+      const nextStar = this.pickNextStarStation(
+        this.state.lastStarTileId ?? undefined,
+        this.state.targetStation?.tileId
+      );
+      this.state.starStation = nextStar;
+      this.state.starRespawnDay = null;
+      const starTile = getTileById(nextStar.tileId);
+      return starTile ? `星星登場 · ${starTile.name}` : '星星登場';
+    }
+    return undefined;
+  }
+
+  public pickNextStarStation(
+    excludeTileId?: number,
+    avoidOtherTileId?: number
+  ): { tileId: number } {
+    const hardEligible = BOARD_TILES.filter(
+      (t) =>
+        t.id !== START_TILE_ID &&
+        t.type !== 'jail' &&
+        t.type !== 'goToJail' &&
+        t.type !== 'tax' &&
+        t.id !== excludeTileId &&
+        t.id !== avoidOtherTileId
+    );
+    const eligible =
+      hardEligible.length > 0
+        ? hardEligible
+        : BOARD_TILES.filter((t) => t.id !== START_TILE_ID && t.id !== excludeTileId);
+
+    // Fairness Tier 1: Unowned property/utility OR non-ownable public/event station
+    const tier1 = eligible.filter((t) => {
+      const isOwnable = t.type === 'property' || t.type === 'utility' || t.type === 'mtr';
+      if (!isOwnable) return true;
+      return !this.state.properties[t.id];
+    });
+
+    // Fairness Tier 2: Owned Lv.0 (no houses) property NOT part of a completed monopoly
+    const tier2 = eligible.filter((t) => {
+      const prop = this.state.properties[t.id];
+      if (!prop || t.type !== 'property') return false;
+      if (prop.houses > 0) return false;
+      const isMono = Boolean(t.colorGroup && this.ownsColorGroup(prop.ownerId, t.colorGroup));
+      return !isMono;
+    });
+
+    // Fairness Tier 3: Owned Lv.1-Lv.2 non-monopoly property
+    const tier3 = eligible.filter((t) => {
+      const prop = this.state.properties[t.id];
+      if (!prop || t.type !== 'property') return false;
+      if (prop.houses < 1 || prop.houses > 2) return false;
+      const isMono = Boolean(t.colorGroup && this.ownsColorGroup(prop.ownerId, t.colorGroup));
+      return !isMono;
+    });
+
+    for (const tier of [tier1, tier2, tier3]) {
+      const picked = this.pickFromDistFiltered(
+        tier,
+        excludeTileId,
+        avoidOtherTileId,
+        STAR_MIN_PREV_DISTANCE,
+        OBJECTIVE_SEPARATION_DISTANCE
+      );
+      if (picked) return { tileId: picked.id };
+    }
+
+    // Fairness Tier 4 (Ultimate late-game fallback): lowest current rent
+    const scored = eligible.map((t) => ({
+      tile: t,
+      rent: this.state.properties[t.id] ? this.calculateRent(t.id, 7) : 0,
+    }));
+    const minRent = Math.min(...scored.map((s) => s.rent));
+    const lowestTier = scored.filter((s) => s.rent === minRent).map((s) => s.tile);
+    const fallback =
+      this.pickFromDistFiltered(
+        lowestTier,
+        excludeTileId,
+        avoidOtherTileId,
+        STAR_MIN_PREV_DISTANCE,
+        OBJECTIVE_SEPARATION_DISTANCE
+      ) ?? eligible[0];
+    return { tileId: fallback.id };
+  }
+
+  public pickNextTargetStation(
+    excludeTileId?: number,
+    claimedToday: boolean = false,
+    avoidOtherTileId?: number
+  ): {
+    tileId: number;
+    reward: number;
+    unclaimedDays: number;
+    claimedToday: boolean;
+  } {
+    const baseCandidates = BOARD_TILES.filter(
+      (t) =>
+        isRemoteStation(t) &&
+        t.id !== START_TILE_ID &&
+        t.type !== 'jail' &&
+        t.type !== 'goToJail' &&
+        t.id !== excludeTileId &&
+        t.id !== avoidOtherTileId
+    );
+    const allEligible = BOARD_TILES.filter(
+      (t) =>
+        t.id !== START_TILE_ID &&
+        t.type !== 'jail' &&
+        t.type !== 'goToJail' &&
+        t.id !== excludeTileId &&
+        t.id !== avoidOtherTileId
+    );
+    const pool = baseCandidates.length > 0 ? baseCandidates : allEligible;
+    const chosen =
+      this.pickFromDistFiltered(
+        pool,
+        excludeTileId,
+        avoidOtherTileId,
+        TARGET_MIN_BFS_DISTANCE,
+        OBJECTIVE_SEPARATION_DISTANCE
+      ) ??
+      this.pickFromDistFiltered(
+        allEligible,
+        excludeTileId,
+        avoidOtherTileId,
+        6,
+        OBJECTIVE_SEPARATION_DISTANCE
+      ) ??
+      allEligible[0];
+
+    return {
+      tileId: chosen.id,
+      reward: TARGET_BASE_REWARD,
+      unclaimedDays: 0,
+      claimedToday,
+    };
+  }
+
+  private rolloverTargetStationForDays(daysAdvanced: number): string | undefined {
+    const target = this.state.targetStation;
+    if (!target || daysAdvanced <= 0) return undefined;
+
+    const prevReward = target.reward;
+    let remainingDays = daysAdvanced;
+
+    // First day boundary: if someone already claimed a bounty during the finishing day,
+    // reset claimedToday cleanly without prematurely bumping the freshly assigned target.
+    if (target.claimedToday) {
+      target.claimedToday = false;
+      remainingDays -= 1;
+    }
+
+    if (remainingDays > 0) {
+      target.unclaimedDays = (target.unclaimedDays ?? 0) + remainingDays;
+      target.reward = Math.min(
+        TARGET_MAX_REWARD,
+        target.reward + remainingDays * TARGET_DAILY_ROLLOVER
+      );
+    }
+
+    if (target.reward > prevReward) {
+      const tName = getTileById(target.tileId)?.name ?? '目標站';
+      return target.reward >= TARGET_MAX_REWARD
+        ? `目標賞金滿額 · ${tName} ${formatHKD(target.reward)}`
+        : `目標賞金加碼 · ${tName} ${formatHKD(target.reward)}`;
+    }
+    return undefined;
+  }
+
+  public computeMondayPropertyIncome(player: PlayerState): number {
+    // Jail Revenue Freeze: jailed players earn $0 passive property income on Monday
+    if (player.inJail) return 0;
+    let total = 0;
+    for (const prop of Object.values(this.state.properties)) {
+      if (prop.ownerId !== player.id) continue;
+      const tile = getTileById(prop.tileId);
+      if (!tile || !tile.price) continue;
+      total += getWeeklyPropertyIncome(tile, prop.houses);
+    }
+    return total;
+  }
+
+  private runWeeklyMondayPayout(): Array<{
+    playerId: string;
+    week: number;
+    salary: number;
+    propertyIncome: number;
+    dividend: number;
+    total: number;
+    inJailFrozen: boolean;
+  }> {
     // Only pay starting Week 2 Monday, guarded against double-payout for the same week
     if (
       this.state.dayOfWeek !== 1 ||
       this.state.weekNumber < 2 ||
       this.lastWeeklyPayoutWeek >= this.state.weekNumber
     ) {
-      return null;
+      return [];
     }
 
     this.lastWeeklyPayoutWeek = this.state.weekNumber;
     const dividendPct = Math.round(WEEKLY_DIVIDEND_RATE * 100);
-    const dividendNotes: string[] = [];
+    const payouts: Array<{
+      playerId: string;
+      week: number;
+      salary: number;
+      propertyIncome: number;
+      dividend: number;
+      total: number;
+      inJailFrozen: boolean;
+    }> = [];
 
     for (const p of this.state.players) {
       if (p.isBankrupt) continue;
-      this.applyCashDelta(p.id, WEEKLY_SALARY, '週一固定週薪', START_TILE_ID);
+      this.applyCashDelta(p.id, WEEKLY_SALARY, '週一週薪', START_TILE_ID);
 
+      // Passive property rental yield (8% urban/mid, 12% remote + $50/house)
+      const propertyIncome = this.computeMondayPropertyIncome(p);
+      if (propertyIncome > 0) {
+        this.applyCashDelta(p.id, propertyIncome, '週一物業收息', START_TILE_ID);
+      }
+
+      // Long holdings ONLY (shortPositions never receive dividends)
       const portfolioValue = this.getPortfolioValue(p);
-      if (portfolioValue > 0) {
-        const dividend = Math.round(portfolioValue * WEEKLY_DIVIDEND_RATE);
-        if (dividend > 0) {
-          this.applyCashDelta(p.id, dividend, `週一港股 ${dividendPct}% 股息`, START_TILE_ID);
-          dividendNotes.push(`${p.name} 股息 +${formatHKD(dividend)}`);
-        }
+      const dividend = portfolioValue > 0 ? Math.round(portfolioValue * WEEKLY_DIVIDEND_RATE) : 0;
+      if (dividend > 0) {
+        this.applyCashDelta(p.id, dividend, `週一股息 ${dividendPct}%`, START_TILE_ID);
+      }
+      const total = WEEKLY_SALARY + propertyIncome + dividend;
+      if (total > 0) {
+        payouts.push({
+          playerId: p.id,
+          week: this.state.weekNumber,
+          salary: WEEKLY_SALARY,
+          propertyIncome,
+          dividend,
+          total,
+          inJailFrozen: Boolean(p.inJail),
+        });
       }
     }
 
-    const divSuffix = dividendNotes.length > 0 ? `（${dividendNotes.join('、')}）` : '（按開市前持股計算）';
-    return `第 ${this.state.weekNumber} 週 · 星期一：已發放週薪 ${formatHKD(WEEKLY_SALARY)} 及 ${dividendPct}% 股息${divSuffix}，集體開市開始！`;
+    return payouts;
+  }
+
+  private clearCashBanners(): void {
+    if (this.cashBannerTimer) {
+      clearTimeout(this.cashBannerTimer);
+      this.cashBannerTimer = null;
+    }
+    this.cashBannerByPlayer.clear();
+    this.publicCashBanner = null;
+  }
+
+  private showMondayPayoutBanners(
+    payouts: Array<{
+      playerId: string;
+      week: number;
+      salary: number;
+      propertyIncome: number;
+      dividend: number;
+      total: number;
+      inJailFrozen?: boolean;
+    }>,
+    onComplete: () => void,
+    starSpawnNote?: string
+  ): void {
+    this.clearCashBanners();
+    if (payouts.length === 0) {
+      onComplete();
+      return;
+    }
+    const now = Date.now();
+    const endsAt = now + MONDAY_PAYOUT_DISPLAY_MS;
+    // STRICTLY per-socket private: NEVER set publicCashBanner for monday_payout
+    for (const entry of payouts) {
+      this.cashBannerByPlayer.set(entry.playerId, {
+        id: randomId('cb'),
+        kind: 'monday_payout',
+        week: entry.week,
+        salary: entry.salary,
+        propertyIncome: entry.propertyIncome,
+        dividend: entry.dividend,
+        total: entry.total,
+        inJailFrozen: entry.inJailFrozen,
+        starSpawnNote,
+        startedAt: now,
+        endsAt,
+      });
+    }
+    // Open Monday Market Session immediately while keeping the private 7s payout card visible
+    try {
+      onComplete();
+    } catch {
+      this.enterWaitingRoll();
+    }
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      this.broadcast();
+    }, MONDAY_PAYOUT_DISPLAY_MS);
+  }
+
+  private showBountyClaimedBanner(player: PlayerState, stationName: string, amount: number): void {
+    this.clearCashBanners();
+    const now = Date.now();
+    const endsAt = now + CASH_BANNER_DURATION_MS;
+    this.publicCashBanner = {
+      id: randomId('cb'),
+      kind: 'bounty_claimed',
+      stationName,
+      playerName: player.name,
+      amount,
+      startedAt: now,
+      endsAt,
+    };
+    this.broadcast();
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      this.broadcast();
+    }, CASH_BANNER_DURATION_MS);
+  }
+
+  private showStarClaimedBanner(
+    player: PlayerState,
+    stationName: string,
+    starsAwarded: number,
+    totalStars: number
+  ): void {
+    this.clearCashBanners();
+    const now = Date.now();
+    const endsAt = now + CASH_BANNER_DURATION_MS;
+    this.publicCashBanner = {
+      id: randomId('cb'),
+      kind: 'star_claimed',
+      stationName,
+      playerName: player.name,
+      starsAwarded,
+      totalStars,
+      startedAt: now,
+      endsAt,
+    };
+    this.broadcast();
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      this.broadcast();
+    }, CASH_BANNER_DURATION_MS);
+  }
+
+  private showRentCashBanner(
+    payer: PlayerState,
+    landlord: PlayerState | null,
+    stationName: string,
+    amount: number,
+    onComplete?: () => void
+  ): void {
+    if (amount <= 0) {
+      onComplete?.();
+      return;
+    }
+    this.clearCashBanners();
+    const now = Date.now();
+    const endsAt = now + CASH_BANNER_DURATION_MS;
+    const landlordName = landlord?.name ?? '業主';
+    this.cashBannerByPlayer.set(payer.id, {
+      id: randomId('cb'),
+      kind: 'rent_paid',
+      stationName,
+      counterpartyName: landlordName,
+      amount,
+      startedAt: now,
+      endsAt,
+    });
+    if (landlord) {
+      this.cashBannerByPlayer.set(landlord.id, {
+        id: randomId('cb'),
+        kind: 'rent_received',
+        stationName,
+        counterpartyName: payer.name,
+        amount,
+        startedAt: now,
+        endsAt,
+      });
+    }
+    this.publicCashBanner = {
+      id: randomId('cb'),
+      kind: 'rent_spectator',
+      stationName,
+      payerName: payer.name,
+      landlordName,
+      amount,
+      startedAt: now,
+      endsAt,
+    };
+    this.broadcast();
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      try {
+        if (onComplete) onComplete();
+        else this.broadcast();
+      } catch {
+        this.enterWaitingRoll();
+      }
+    }, CASH_BANNER_DURATION_MS);
+  }
+
+  private showRentOwnerJailedBanner(
+    payer: PlayerState,
+    landlord: PlayerState,
+    stationName: string,
+    onComplete?: () => void
+  ): void {
+    this.clearCashBanners();
+    const now = Date.now();
+    const endsAt = now + CASH_BANNER_DURATION_MS;
+    this.cashBannerByPlayer.set(payer.id, {
+      id: randomId('cb'),
+      kind: 'rent_owner_jailed',
+      stationName,
+      payerName: payer.name,
+      landlordName: landlord.name,
+      role: 'payer',
+      startedAt: now,
+      endsAt,
+    });
+    this.cashBannerByPlayer.set(landlord.id, {
+      id: randomId('cb'),
+      kind: 'rent_owner_jailed',
+      stationName,
+      payerName: payer.name,
+      landlordName: landlord.name,
+      role: 'landlord',
+      startedAt: now,
+      endsAt,
+    });
+    this.publicCashBanner = {
+      id: randomId('cb'),
+      kind: 'rent_owner_jailed',
+      stationName,
+      payerName: payer.name,
+      landlordName: landlord.name,
+      role: 'spectator',
+      startedAt: now,
+      endsAt,
+    };
+    this.broadcast();
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      try {
+        if (onComplete) onComplete();
+        else this.broadcast();
+      } catch {
+        this.enterWaitingRoll();
+      }
+    }, CASH_BANNER_DURATION_MS);
+  }
+
+  private showRentWaivedBanner(
+    payer: PlayerState,
+    landlord: PlayerState | null,
+    stationName: string,
+    onComplete?: () => void
+  ): void {
+    this.clearCashBanners();
+    const now = Date.now();
+    const endsAt = now + CASH_BANNER_DURATION_MS;
+    const landlordName = landlord?.name ?? '業主';
+    this.cashBannerByPlayer.set(payer.id, {
+      id: randomId('cb'),
+      kind: 'rent_waived',
+      stationName,
+      payerName: payer.name,
+      landlordName,
+      role: 'payer',
+      startedAt: now,
+      endsAt,
+    });
+    if (landlord) {
+      this.cashBannerByPlayer.set(landlord.id, {
+        id: randomId('cb'),
+        kind: 'rent_waived',
+        stationName,
+        payerName: payer.name,
+        landlordName,
+        role: 'landlord',
+        startedAt: now,
+        endsAt,
+      });
+    }
+    this.publicCashBanner = {
+      id: randomId('cb'),
+      kind: 'rent_waived',
+      stationName,
+      payerName: payer.name,
+      landlordName,
+      role: 'spectator',
+      startedAt: now,
+      endsAt,
+    };
+    this.broadcast();
+    this.cashBannerTimer = setTimeout(() => {
+      this.clearCashBanners();
+      try {
+        if (onComplete) onComplete();
+        else this.broadcast();
+      } catch {
+        this.enterWaitingRoll();
+      }
+    }, CASH_BANNER_DURATION_MS);
   }
 
   private getPortfolioValue(player: PlayerState): number {
@@ -823,6 +1560,9 @@ export class GameRoom {
   }
 
   public rollDice(playerId: string): { ok: boolean; error?: string } {
+    if (this.isDayTransitionActive() || this.state.pendingDebt) {
+      return { ok: false, error: '請稍候' };
+    }
     const active = this.getActivePlayer();
     if (!active || active.id !== playerId || this.state.phase !== 'WAITING_ROLL') {
       return { ok: false, error: '目前無法擲骰' };
@@ -832,31 +1572,31 @@ export class GameRoom {
     this.state.upgradedThisLanding = false;
 
     let roll =
-      this.state.forcedNextRoll && this.state.forcedNextRoll >= 1 && this.state.forcedNextRoll <= 6
+      this.state.forcedNextRoll && this.state.forcedNextRoll >= 1 && this.state.forcedNextRoll <= 12
         ? this.state.forcedNextRoll
-        : Math.floor(Math.random() * 6) + 1;
+        : Math.floor(Math.random() * 6) + 1 + (Math.floor(Math.random() * 6) + 1);
     this.state.forcedNextRoll = null;
     if (active.maxNextRoll && active.maxNextRoll > 0) {
       roll = Math.min(roll, active.maxNextRoll);
       active.maxNextRoll = undefined;
     }
     this.state.lastDice = roll;
+    this.moveAccumulatedTolls.clear();
 
     if (active.inJail) {
-      if (roll === 6) {
+      if (roll >= 10) {
         active.inJail = false;
         active.jailTurns = 0;
-        this.setToast(`${active.name} 擲出 6 點，免費成功出獄！`, 'emerald');
       } else {
         active.jailTurns += 1;
         if (active.jailTurns >= 3) {
           active.inJail = false;
           active.jailTurns = 0;
-          this.applyCashDelta(active.id, -JAIL_BAIL, '監獄保釋金', JAIL_TILE_ID);
-          this.setToast(`${active.name} 滿三回合自動繳付 ${formatHKD(JAIL_BAIL)} 出獄`, 'crimson');
-          if (this.checkBankruptcy(active)) return { ok: true };
+          // Route forced 3rd-turn bail cleanly through pendingDebt if cash < JAIL_BAIL ($0 cash stays alive)
+          if (this.chargePlayerOrEnterDebt(active, JAIL_BAIL, null, '保釋金', JAIL_TILE_ID, 'resume_turn')) {
+            return { ok: true };
+          }
         } else {
-          this.setToast(`${active.name} 擲出 ${roll} 點，未能出獄 (${active.jailTurns}/3)（需擲出 6 點或保釋）`, 'neutral');
           this.state.phase = 'END_TURN';
           this.state.turnExpiresAt = null;
           this.broadcast();
@@ -880,15 +1620,68 @@ export class GameRoom {
     return { ok: true };
   }
 
-  private pickSmartBranch(player: PlayerState, options: number[]): number {
+  private pickSmartBranch(player: PlayerState, options: number[], remainingSteps: number = 2): number {
+    const starId = this.state.starStation?.tileId;
+    const targetId = this.state.targetStation?.tileId;
+    const starDists = starId !== undefined ? this.computeBfsDistances(starId) : null;
+    const targetDists = targetId !== undefined ? this.computeBfsDistances(targetId) : null;
+    const curStarDist = starDists?.get(player.position) ?? 99;
+    const curTargetDist = targetDists?.get(player.position) ?? 99;
+
+    const myStars = player.stars ?? 0;
+    const maxOpponentStars = Math.max(
+      0,
+      ...this.state.players
+        .filter((p) => p.id !== player.id && !p.isBankrupt)
+        .map((p) => p.stars ?? 0)
+    );
+    const urgentStarRace =
+      myStars >= 3 ||
+      maxOpponentStars >= 3 ||
+      maxOpponentStars - myStars >= 1;
+    const cashTight = player.cash < 3000;
+    const bountyReward = this.state.targetStation?.reward ?? TARGET_BASE_REWARD;
+
+    const starStepWeight = urgentStarRace ? 46 : !cashTight ? 24 : 14;
+    const starExactLandBonus = urgentStarRace ? 140 : 85;
+    const bountyStepWeight = cashTight ? 26 : bountyReward >= 1800 ? 18 : 10;
+    const bountyExactLandBonus = cashTight ? 85 : bountyReward >= 2100 ? 70 : 40;
+
     const scored = options.map((optId) => {
       const tile = getTileById(optId);
       const prop = this.state.properties[optId];
-      let score = Math.random() * 12;
-      if (!prop && tile?.price && player.cash >= tile.price) score += 22;
-      if (prop && prop.ownerId !== player.id) score -= 25;
-      if (optId === START_TILE_ID) score += 18;
-      if (tile?.isExpressHub) score += 8;
+      let score = Math.random() * 10;
+
+      // Objective 1: Star Station pursuit (exact landing only!)
+      if (starDists && starId !== undefined) {
+        const optStarDist = starDists.get(optId) ?? 99;
+        if (optId === starId && remainingSteps === 1) {
+          score += starExactLandBonus;
+        } else if (optId !== starId) {
+          score += (curStarDist - optStarDist) * starStepWeight;
+        }
+      }
+
+      // Objective 2: Rollover Cash Bounty pursuit (exact landing only!)
+      if (targetDists && targetId !== undefined) {
+        const optTargetDist = targetDists.get(optId) ?? 99;
+        if (optId === targetId && remainingSteps === 1) {
+          score += bountyExactLandBonus;
+        } else if (optId !== targetId) {
+          score += (curTargetDist - optTargetDist) * bountyStepWeight;
+        }
+      }
+
+      if (!prop && tile?.price && player.cash >= tile.price) score += 18;
+      if (prop && prop.ownerId !== player.id) {
+        const owner = this.state.players.find((p) => p.id === prop.ownerId && !p.isBankrupt);
+        if (owner && !owner.inJail) {
+          const estRent = this.calculateRent(optId, 7);
+          const severeRisk = estRent >= player.cash * 0.35;
+          score -= severeRisk ? 90 : 24;
+        }
+      }
+      if (optId === START_TILE_ID) score += 8;
       return { optId, score };
     });
     scored.sort((a, b) => b.score - a.score);
@@ -942,14 +1735,38 @@ export class GameRoom {
     isInitialRoll: boolean,
     initialPrevTileId: number | null
   ): void {
+    if (isInitialRoll) {
+      this.duelUsedThisTurn = false;
+      this.declinedOpponentIdsThisTurn.clear();
+    }
+
     const from = player.position;
     const path: number[] = [...initialPath];
     let curr = path.length > 0 ? path[path.length - 1] : from;
     let prev = path.length > 0 ? from : initialPrevTileId;
     let remaining = stepsRemaining;
     let branchOptions: number[] | null = null;
+    let encounterOpponents: string[] = [];
 
-    while (remaining > 0) {
+    const findEligibleOpponentsAt = (tileId: number): string[] => {
+      if (this.duelUsedThisTurn || this.duelController.state) return [];
+      return this.state.players
+        .filter(
+          (p) =>
+            p.id !== player.id &&
+            !p.isBankrupt &&
+            !p.inJail &&
+            p.position === tileId &&
+            !this.declinedOpponentIdsThisTurn.has(p.id)
+        )
+        .map((p) => p.id);
+    };
+
+    if (path.length > 0) {
+      encounterOpponents = findEligibleOpponentsAt(curr);
+    }
+
+    while (remaining > 0 && encounterOpponents.length === 0) {
       const tile = getTileById(curr);
       if (!tile || tile.neighbors.length === 0) break;
 
@@ -969,6 +1786,12 @@ export class GameRoom {
       curr = nextId;
       path.push(curr);
       remaining -= 1;
+
+      const found = findEligibleOpponentsAt(curr);
+      if (found.length > 0) {
+        encounterOpponents = found;
+        break;
+      }
     }
 
     player.position = curr;
@@ -995,10 +1818,55 @@ export class GameRoom {
 
     this.broadcast();
 
+    // Note: starStation & targetStation trigger on EXACT LANDING ONLY (inside resolveLanding).
+    // Passing tolls (過路費) remain on intermediate steps only (NOT final landing tile).
+    const isIntermediatePause =
+      (branchOptions && remaining > 0) || (encounterOpponents.length > 0 && remaining > 0);
+    const intermediateSteps = isIntermediatePause ? path : path.slice(0, -1);
+    for (const midTileId of intermediateSteps) {
+      const prop = this.state.properties[midTileId];
+      if (!prop || prop.ownerId === player.id || prop.houses < 1) continue;
+      const owner = this.state.players.find((p) => p.id === prop.ownerId && !p.isBankrupt);
+      // Jail Revenue Freeze: skip passing tolls when owner is in jail
+      if (!owner || owner.inJail) continue;
+      const midTile = getTileById(midTileId);
+      const hasMidMonopoly = Boolean(
+        midTile?.colorGroup && this.ownsColorGroup(owner.id, midTile.colorGroup)
+      );
+      const toll = getPassingTollAmount(midTile, prop.houses, hasMidMonopoly);
+      if (toll <= 0) continue;
+      const existing = this.moveAccumulatedTolls.get(owner.id) ?? { amount: 0, stations: [] };
+      existing.amount += toll;
+      const stName = getTileById(midTileId)?.name;
+      if (stName && !existing.stations.includes(stName)) existing.stations.push(stName);
+      this.moveAccumulatedTolls.set(owner.id, existing);
+    }
+
     const baseDelay = isInitialRoll ? 720 : 80;
     const animMs = baseDelay + path.length * 175 + 120;
 
-    if (branchOptions && remaining > 0) {
+    if (encounterOpponents.length > 0) {
+      const encOps = encounterOpponents;
+      const rem = remaining;
+      const prevSnap = prev;
+      this.phaseTimer = setTimeout(() => {
+        this.pendingDuelResume = {
+          playerId: player.id,
+          tileId: curr,
+          remainingSteps: rem,
+          dice,
+          prevTileId: prevSnap,
+          isFinalStep: rem === 0,
+        };
+        this.duelController.startOffer({
+          challengerId: player.id,
+          eligibleOpponentIds: encOps,
+          tileId: curr,
+          remainingSteps: rem,
+          isFinalStep: rem === 0,
+        });
+      }, animMs);
+    } else if (branchOptions && remaining > 0) {
       const opts = branchOptions;
       const rem = remaining;
       this.phaseTimer = setTimeout(() => {
@@ -1006,9 +1874,79 @@ export class GameRoom {
       }, animMs);
     } else {
       this.phaseTimer = setTimeout(() => {
-        this.resolveLanding(player, curr, dice);
+        this.finishMoveSettlement(player, curr, dice);
       }, animMs);
     }
+  }
+
+  private finishMoveSettlement(player: PlayerState, curr: number, dice: number): void {
+    // Settle aggregated Passing Tolls once before landing actions (debt-safe)
+    if (this.moveAccumulatedTolls.size > 0) {
+      const tolls = Array.from(this.moveAccumulatedTolls.entries());
+      this.moveAccumulatedTolls.clear();
+      let totalToll = 0;
+      let primaryLandlord: PlayerState | null = null;
+      let stationSummary = '過路費';
+      for (const [landlordId, info] of tolls) {
+        totalToll += info.amount;
+        const lPlayer = this.state.players.find((p) => p.id === landlordId && !p.isBankrupt) ?? null;
+        if (!primaryLandlord) {
+          primaryLandlord = lPlayer;
+          stationSummary = info.stations[0] ?? '過路費';
+        }
+      }
+      if (player.cash < totalToll) {
+        this.chargePlayerOrEnterDebt(
+          player,
+          totalToll,
+          primaryLandlord?.id ?? null,
+          '過路費',
+          curr,
+          'advance_turn'
+        );
+        return;
+      }
+      for (const [landlordId, info] of tolls) {
+        this.applyCashDelta(player.id, -info.amount, `過路費 (${info.stations.join('、')})`, curr);
+        this.applyCashDelta(landlordId, info.amount, `過路費 (${info.stations.join('、')})`, curr);
+      }
+      this.showRentCashBanner(player, primaryLandlord, `過路 · ${stationSummary}`, totalToll, () => {
+        this.resolveLanding(player, curr, dice);
+      });
+      return;
+    }
+    this.resolveLanding(player, curr, dice);
+  }
+
+  public duelOfferAction(
+    playerId: string,
+    payload: {
+      action: 'CHALLENGE' | 'SKIP';
+      opponentId?: string;
+      gameId?: DuelGameId | 'RANDOM';
+      stake?: number;
+    }
+  ): { ok: boolean; error?: string } {
+    return this.duelController.handleOfferAction(playerId, payload);
+  }
+
+  public duelRespond(playerId: string, accept: boolean): { ok: boolean; error?: string } {
+    const res = this.duelController.handleRespond(playerId, accept);
+    if (res.ok && accept) {
+      this.duelUsedThisTurn = true;
+    }
+    return res;
+  }
+
+  public duelPracticeReady(playerId: string, ready: boolean): { ok: boolean; error?: string } {
+    return this.duelController.handlePracticeReady(playerId, ready);
+  }
+
+  public duelSubmitAction(
+    playerId: string,
+    payload: Record<string, unknown>
+  ): { ok: boolean; error?: string } {
+    return this.duelController.handleSubmitAction(playerId, payload);
   }
 
   public choosePath(playerId: string, nextTileId: number): { ok: boolean; error?: string } {
@@ -1039,8 +1977,12 @@ export class GameRoom {
   }
 
   private pushCardReveal(payload: Omit<CardRevealPayload, 'id' | 'timestamp'>): void {
+    const recipient = this.state.players.find((p) => p.id === payload.recipientId);
     const entry: CardRevealPayload = {
       ...payload,
+      recipientMascotId:
+        payload.recipientMascotId ??
+        (recipient ? resolvePlayerMascotId(recipient.mascotId, recipient.seatIndex) : undefined),
       id: randomId('crd'),
       timestamp: Date.now(),
     };
@@ -1148,6 +2090,29 @@ export class GameRoom {
     const tile = getTileById(tileId);
     if (!tile) return;
     const lineColor = MTR_LINE_META[tile.line]?.color ?? '#D4AF37';
+
+    // Exact-Landing-Only Objective Claims (停正先計，經過唔計):
+    // Evaluated here so pass-through steps NEVER claim stars or target bounties,
+    // while landing rent/tax/pendingDebt still settle cleanly before STARS victory is checked.
+    const star = this.state.starStation;
+    if (star && tileId === star.tileId) {
+      player.stars = (player.stars ?? 0) + 1;
+      this.state.lastStarTileId = tileId;
+      this.state.starStation = null;
+      this.state.starRespawnDay = this.state.dayNumber + STAR_RESPAWN_COOLDOWN_DAYS;
+      this.showStarClaimedBanner(player, tile.name, 1, player.stars);
+    }
+
+    const target = this.state.targetStation;
+    if (target && tileId === target.tileId) {
+      this.applyCashDelta(player.id, target.reward, `打卡 ${tile.name}`, tileId);
+      this.state.targetStation = this.pickNextTargetStation(
+        tileId,
+        true,
+        this.state.starStation?.tileId
+      );
+      this.showBountyClaimedBanner(player, tile.name, target.reward);
+    }
 
     if (tile.type === 'go' || tile.type === 'jail' || tile.type === 'freeParking') {
       if (tile.type === 'freeParking') {
@@ -1268,7 +2233,9 @@ export class GameRoom {
         this.scheduleAutoActionIfNeeded();
         return;
       }
-      this.applyCashDelta(player.id, -tax, tile.name, tile.id);
+      if (this.chargePlayerOrEnterDebt(player, tax, null, '稅項', tile.id, 'advance_turn')) {
+        return;
+      }
       this.setLandingFeedback({
         playerId: player.id,
         playerName: player.name,
@@ -1280,7 +2247,6 @@ export class GameRoom {
         summary: '繳納庫房稅項',
       });
       this.setToast(`${player.name} 繳交 ${tile.name} ${formatHKD(tax)}`, 'crimson');
-      if (this.checkBankruptcy(player)) return;
       this.finishOrRepeatTurn(player);
       return;
     }
@@ -1408,7 +2374,6 @@ export class GameRoom {
 
     if (existingProp.ownerId === player.id) {
       if (
-        !existingProp.mortgaged &&
         tile.type === 'property' &&
         tile.houseCost &&
         existingProp.houses < 5 &&
@@ -1438,15 +2403,29 @@ export class GameRoom {
       return;
     }
 
-    if (existingProp.mortgaged) {
-      this.setToast(`${tile.name} 已按揭，無需繳租`, 'neutral');
+    const owner = this.state.players.find((p) => p.id === existingProp.ownerId);
+    if (!owner || owner.isBankrupt) {
       this.finishOrRepeatTurn(player);
       return;
     }
 
-    const owner = this.state.players.find((p) => p.id === existingProp.ownerId);
-    if (!owner || owner.isBankrupt) {
-      this.finishOrRepeatTurn(player);
+    // Jail Revenue Freeze: check owner.inJail BEFORE rent, BEFORE 免租金牌, and BEFORE pendingDebt
+    if (owner.inJail) {
+      this.setLandingFeedback({
+        playerId: player.id,
+        playerName: player.name,
+        tileId: tile.id,
+        tileName: tile.name,
+        lineColor,
+        ownerId: owner.id,
+        ownerName: owner.name,
+        amount: 0,
+        kind: 'safe',
+        summary: '業主坐監停租',
+      });
+      this.showRentOwnerJailedBanner(player, owner, tile.name, () => {
+        this.finishOrRepeatTurn(player);
+      });
       return;
     }
 
@@ -1472,8 +2451,9 @@ export class GameRoom {
       return;
     }
 
-    this.applyCashDelta(player.id, -rent, `租金 (${tile.name})`, tile.id);
-    this.applyCashDelta(owner.id, rent, `收租 (${tile.name})`, tile.id);
+    if (this.chargePlayerOrEnterDebt(player, rent, owner.id, '租金', tile.id, 'advance_turn')) {
+      return;
+    }
     this.setLandingFeedback({
       playerId: player.id,
       playerName: player.name,
@@ -1486,10 +2466,9 @@ export class GameRoom {
       kind: 'rent',
       summary: '繳付租金',
     });
-    this.setToast(`${player.name} 向 ${owner.name} 繳付 ${tile.name} 租金 ${formatHKD(rent)}`, 'crimson');
-
-    if (this.checkBankruptcy(player)) return;
-    this.finishOrRepeatTurn(player);
+    this.showRentCashBanner(player, owner, tile.name, rent, () => {
+      this.finishOrRepeatTurn(player);
+    });
   }
 
   public buyProperty(playerId: string): { ok: boolean; error?: string } {
@@ -1514,7 +2493,6 @@ export class GameRoom {
       tileId: tile.id,
       ownerId: active.id,
       houses: 0,
-      mortgaged: false,
     };
     this.state.pendingAction = null;
     if (tile.colorGroup && this.ownsColorGroup(active.id, tile.colorGroup)) {
@@ -1781,6 +2759,9 @@ export class GameRoom {
   }
 
   public placeBid(playerId: string, amount: number): { ok: boolean; error?: string } {
+    if (this.isDayTransitionActive()) {
+      return { ok: false, error: '換日過場中' };
+    }
     if (this.state.phase !== 'AUCTION' || !this.state.auction) {
       return { ok: false, error: '目前沒有進行中的拍賣' };
     }
@@ -1985,7 +2966,6 @@ export class GameRoom {
             tileId: auction.item.tileId,
             ownerId: winner.id,
             houses: 0,
-            mortgaged: false,
           };
         } else {
           const vis = this.mapSkillVisual(auction.item.itemType);
@@ -2175,8 +3155,46 @@ export class GameRoom {
           const remaining = h.shares - sellQty;
           if (remaining <= 0) delete trader.holdings[code];
           else trader.holdings[code] = { shares: remaining, avgCost: h.avgCost };
-          this.applyCashDelta(trader.id, proceeds, `AI 沽出 ${code} ×${sellQty}`);
+          this.applyCashDelta(trader.id, proceeds, '股票交易');
           tradeCount++;
+        }
+      }
+
+      // Cover profitable AI shorts (>= 10% drop)
+      for (const [code, s] of Object.entries({ ...(trader.shortPositions ?? {}) })) {
+        const st = this.state.stocks[code];
+        if (!st || s.shares <= 0) continue;
+        if (st.price <= s.avgEntryPrice * 0.9) {
+          const payout = Math.max(0, Math.round((2 * s.avgEntryPrice - st.price) * s.shares));
+          delete trader.shortPositions![code];
+          this.applyCashDelta(trader.id, payout, '股票交易');
+          tradeCount++;
+        }
+      }
+
+      // Light AI shorting on sharp spikes (+8%+) for volatile stocks (8888, 0700, 1810)
+      if (trader.cash > 7000) {
+        const volatileCodes = ['8888', '0700', '1810'];
+        const spiked = volatileCodes
+          .map((c) => this.state.stocks[c])
+          .find((st) => st && st.previousPrice > 0 && (st.price - st.previousPrice) / st.previousPrice >= 0.08);
+        if (spiked && Math.random() < 0.45) {
+          const budget = Math.min(1200, Math.floor(trader.cash * 0.1));
+          const qty = Math.floor(budget / spiked.price);
+          if (qty > 0) {
+            const collateral = qty * spiked.price;
+            if (!trader.shortPositions) trader.shortPositions = {};
+            const prev = trader.shortPositions[spiked.code];
+            if (prev && prev.shares > 0) {
+              const nextShares = prev.shares + qty;
+              const nextAvg = (prev.shares * prev.avgEntryPrice + collateral) / nextShares;
+              trader.shortPositions[spiked.code] = { shares: nextShares, avgEntryPrice: nextAvg };
+            } else {
+              trader.shortPositions[spiked.code] = { shares: qty, avgEntryPrice: spiked.price };
+            }
+            this.applyCashDelta(trader.id, -collateral, '股票交易');
+            tradeCount++;
+          }
         }
       }
 
@@ -2196,7 +3214,7 @@ export class GameRoom {
               shares: totalShares,
               avgCost: Math.round(newAvg * 100) / 100,
             };
-            this.applyCashDelta(trader.id, -cost, `AI 買入 ${st.code} ×${qty}`);
+            this.applyCashDelta(trader.id, -cost, '股票交易');
             tradeCount++;
           }
         }
@@ -2227,10 +3245,196 @@ export class GameRoom {
     this.enterWaitingRoll();
   }
 
+  // =========================================================================
+  // 100% Cash-Collateralized Short Selling (做空 / 買跌 / 平空)
+  // =========================================================================
+
+  public computeNetWorth(player: PlayerState): number {
+    let total = player.cash;
+    for (const prop of Object.values(this.state.properties)) {
+      if (prop.ownerId === player.id) {
+        const tile = getTileById(prop.tileId);
+        total += (tile?.price ?? 0) + prop.houses * (tile?.houseCost ?? 0);
+      }
+    }
+    for (const [code, h] of Object.entries(player.holdings ?? {})) {
+      const st = this.state.stocks[code];
+      if (st && h.shares > 0) {
+        total += st.price * h.shares;
+      }
+    }
+    total += this.getShortEquity(player);
+    if (this.state.pendingDebt?.debtorId === player.id) {
+      total -= this.state.pendingDebt.amountOwed;
+    }
+    return Math.round(total);
+  }
+
+  public getStateForPlayer(viewerPlayerId?: string): RoomState {
+    const stockLeakRegex = /(買入|沽出|賣出|買升|買跌|做空|平空|爆倉|股息|0005|0001|0066|0700|1810|8888)/;
+    const rawBanner =
+      (viewerPlayerId ? this.cashBannerByPlayer.get(viewerPlayerId) : null) ?? this.publicCashBanner;
+    const cashBannerEvent = rawBanner && Date.now() < rawBanner.endsAt ? rawBanner : null;
+    return {
+      ...this.state,
+      cashBannerEvent,
+      activeDuel: this.duelController.getMaskedForViewer(viewerPlayerId),
+      players: this.state.players.map((p) => {
+        const netWorth = this.computeNetWorth(p);
+        if (viewerPlayerId && p.id === viewerPlayerId) {
+          return { ...p, netWorth };
+        }
+        // Strip opponents' stock holdings, short positions, and insider tip for strict privacy
+        return {
+          ...p,
+          holdings: {},
+          shortPositions: {},
+          insiderTip: null,
+          netWorth,
+        };
+      }),
+      recentDeltas: this.state.recentDeltas.map((d) => {
+        if (viewerPlayerId && d.playerId === viewerPlayerId) return d;
+        if (stockLeakRegex.test(d.reason)) {
+          return { ...d, reason: '股票交易' };
+        }
+        return d;
+      }),
+    };
+  }
+
+  public getSocketEntries(): Array<[string, string]> {
+    return Array.from(this.socketByPlayerId.entries());
+  }
+
+  public getShortEquity(player: PlayerState): number {
+    let total = 0;
+    for (const [code, pos] of Object.entries(player.shortPositions ?? {})) {
+      if (!pos || pos.shares <= 0) continue;
+      const curPrice = this.state.stocks[code]?.price ?? pos.avgEntryPrice;
+      const equity = Math.max(0, (2 * pos.avgEntryPrice - curPrice) * pos.shares);
+      total += equity;
+    }
+    return total;
+  }
+
+  public openShort(playerId: string, stockCode: string, qty: number): { ok: boolean; error?: string } {
+    const access = this.validateStockTradeAccess(playerId);
+    if (!access.ok || !access.player) return { ok: false, error: access.error };
+    const player = access.player;
+    const stock = this.state.stocks[stockCode];
+    if (!stock) return { ok: false, error: '找不到股票' };
+    const shares = Math.floor(qty);
+    if (!Number.isInteger(shares) || shares <= 0) return { ok: false, error: '股數無效' };
+
+    const collateral = stock.price * shares;
+    if (player.cash < collateral) {
+      return { ok: false, error: '現金不足以鎖定保證金' };
+    }
+
+    player.cash -= collateral;
+    if (!player.shortPositions) player.shortPositions = {};
+    const existing = player.shortPositions[stockCode];
+    if (existing && existing.shares > 0) {
+      const nextShares = existing.shares + shares;
+      const nextAvg = (existing.shares * existing.avgEntryPrice + shares * stock.price) / nextShares;
+      player.shortPositions[stockCode] = { shares: nextShares, avgEntryPrice: nextAvg };
+    } else {
+      player.shortPositions[stockCode] = { shares, avgEntryPrice: stock.price };
+    }
+
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public closeShort(playerId: string, stockCode: string, qty: number): { ok: boolean; error?: string } {
+    const access = this.validateStockTradeAccess(playerId);
+    if (!access.ok || !access.player) return { ok: false, error: access.error };
+    const player = access.player;
+    const stock = this.state.stocks[stockCode];
+    if (!stock) return { ok: false, error: '找不到股票' };
+    const pos = player.shortPositions?.[stockCode];
+    if (!pos || pos.shares <= 0) return { ok: false, error: '無持倉可平' };
+
+    const closeQty = Math.min(pos.shares, Math.floor(qty));
+    if (closeQty <= 0) return { ok: false, error: '股數無效' };
+
+    const payout = Math.max(0, (2 * pos.avgEntryPrice - stock.price) * closeQty);
+    player.cash += Math.round(payout);
+
+    const remaining = pos.shares - closeQty;
+    if (remaining <= 0 && player.shortPositions) {
+      delete player.shortPositions[stockCode];
+    } else if (player.shortPositions) {
+      player.shortPositions[stockCode] = { shares: remaining, avgEntryPrice: pos.avgEntryPrice };
+    }
+
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public autoLiquidateShorts(): void {
+    for (const player of this.state.players) {
+      if (player.isBankrupt || !player.shortPositions) continue;
+      for (const [code, pos] of Object.entries(player.shortPositions)) {
+        if (!pos || pos.shares <= 0) continue;
+        const curPrice = this.state.stocks[code]?.price ?? pos.avgEntryPrice;
+        if (curPrice >= 2 * pos.avgEntryPrice) {
+          delete player.shortPositions[code];
+        }
+      }
+    }
+  }
+
+  private isDayTransitionActive(): boolean {
+    return Boolean(this.state.dayTransition && Date.now() < this.state.dayTransition.endsAt);
+  }
+
+  private triggerDayTransitionPause(onComplete: () => void, subNote?: string): void {
+    if (this.dayTransitionTimer) {
+      clearTimeout(this.dayTransitionTimer);
+      this.dayTransitionTimer = null;
+    }
+    this.clearAllTimers();
+    this.state.turnExpiresAt = null;
+    const now = Date.now();
+    const dow = this.state.dayOfWeek;
+    const tag =
+      dow === 1 ? '集體開市' : dow >= 2 && dow <= 5 ? '開市中' : dow === 6 ? '拍賣日' : '休市';
+
+    this.state.dayTransition = {
+      id: randomId('dayt'),
+      week: this.state.weekNumber,
+      dayOfWeek: dow,
+      label: DAY_NAMES_HK[dow] ?? `星期${dow}`,
+      tag,
+      subNote,
+      startedAt: now,
+      endsAt: now + DAY_TRANSITION_PAUSE_MS,
+    };
+    this.broadcast();
+
+    this.dayTransitionTimer = setTimeout(() => {
+      this.dayTransitionTimer = null;
+      this.state.dayTransition = null;
+      try {
+        onComplete();
+      } catch {
+        this.enterWaitingRoll();
+      }
+    }, DAY_TRANSITION_PAUSE_MS);
+  }
+
   private validateStockTradeAccess(playerId: string): { ok: boolean; player?: PlayerState; error?: string } {
+    if (this.isDayTransitionActive()) {
+      return { ok: false, error: '換日過場中' };
+    }
     const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
     if (!player) {
       return { ok: false, error: '玩家無法交易港股' };
+    }
+    if (this.state.pendingDebt) {
+      return { ok: false, error: '籌資清償進行中，暫停一般港股交易' };
     }
     const isCollectiveOpen =
       this.state.phase === 'MARKET_SESSION' && Boolean(this.state.marketSession?.active);
@@ -2277,8 +3481,8 @@ export class GameRoom {
       avgCost: Math.round(newAvg * 100) / 100,
     };
 
-    this.applyCashDelta(player.id, -cost, `買入 ${code} ×${qty}`);
-    this.setToast(`${player.name} 以 ${formatHKD(stock.price)} 買入 ${qty} 股 ${stock.name}`, 'neutral');
+    this.applyCashDelta(player.id, -cost, `買升 ${code} ${qty}股`);
+    this.setToast(`${player.name} 已操作股票`, 'neutral');
     this.broadcast();
     return { ok: true };
   }
@@ -2305,8 +3509,8 @@ export class GameRoom {
       player.holdings[code] = { shares: remaining, avgCost: prev.avgCost };
     }
 
-    this.applyCashDelta(player.id, proceeds, `沽出 ${code} ×${qty}`);
-    this.setToast(`${player.name} 以 ${formatHKD(stock.price)} 沽出 ${qty} 股 ${stock.name}`, 'emerald');
+    this.applyCashDelta(player.id, proceeds, `賣出 ${code} ${qty}股`);
+    this.setToast(`${player.name} 已操作股票`, 'neutral');
     this.broadcast();
     return { ok: true };
   }
@@ -2323,7 +3527,7 @@ export class GameRoom {
         bias: activeNews.bias,
         timestamp: Date.now(),
       };
-      this.setToast(`港股快訊：${activeNews.headline}`, activeNews.bias >= 0 ? 'emerald' : 'crimson');
+      this.pushStockFlash(activeNews.headline, activeNews.bias >= 0 ? 'emerald' : 'crimson');
     }
 
     // Apply primed INSIDER_TIP surge on its exact target trading day (Mon-Fri)
@@ -2367,7 +3571,37 @@ export class GameRoom {
       st.price = candle.close;
       st.candles = [...(st.candles ?? []).slice(-23), candle];
       st.history = st.candles.map((c) => c.close);
+
+      // Emit public 股價快訊 for notable >= 6% daily moves (no player names, no INSIDER_TIP leak)
+      if (prevClose > 0) {
+        const realPct = (st.price - prevClose) / prevClose;
+        if (Math.abs(realPct) >= 0.06) {
+          const pctLabel = `${realPct >= 0 ? '+' : ''}${Math.round(realPct * 100)}%`;
+          this.pushStockFlash(
+            `${st.code} ${pctLabel} ${realPct >= 0 ? '急升' : '急挫'}`,
+            realPct >= 0 ? 'emerald' : 'crimson'
+          );
+        }
+      }
     }
+    this.autoLiquidateShorts();
+  }
+
+  private pushStockFlash(headline: string, tone: 'emerald' | 'crimson' | 'gold'): void {
+    const entry = {
+      id: randomId('fl'),
+      headline,
+      tone,
+      timestamp: Date.now(),
+    };
+    this.state.stockFlashes = [entry, ...(this.state.stockFlashes ?? [])].slice(0, 5);
+    this.state.lastMarketNews = {
+      id: entry.id,
+      headline,
+      affectedSector: 'all',
+      bias: tone === 'crimson' ? -0.08 : 0.08,
+      timestamp: entry.timestamp,
+    };
   }
 
   // =========================================================================
@@ -2471,6 +3705,12 @@ export class GameRoom {
     st.price = candle.close;
     st.candles = [...(st.candles ?? []).slice(-23), candle];
     st.history = st.candles.map((c) => c.close);
+    const shockPct = prevClose > 0 ? Math.round(((st.price - prevClose) / prevClose) * 100) : Math.round(pct * 100);
+    this.pushStockFlash(
+      `${st.code} ${shockPct >= 0 ? '+' : ''}${shockPct}% ${shockPct >= 0 ? '拉升' : '回吐'}`,
+      shockPct >= 0 ? 'emerald' : 'crimson'
+    );
+    this.autoLiquidateShorts();
   }
 
   private findNearestUnownedProperty(fromTileId: number): number | null {
@@ -2499,7 +3739,7 @@ export class GameRoom {
     switch (effect) {
       case 'RENT_BONUS': {
         const count = Object.values(this.state.properties).filter(
-          (p) => p.ownerId === active.id && !p.mortgaged
+          (p) => p.ownerId === active.id
         ).length;
         const amt = Math.max(300, Math.min(1500, count * 150));
         this.applyCashDelta(active.id, amt, card.title, active.position);
@@ -2730,9 +3970,6 @@ export class GameRoom {
     if (!tile || tile.type !== 'property' || !tile.houseCost || !prop || prop.ownerId !== playerId) {
       return { ok: false, error: '你未擁有此地皮' };
     }
-    if (prop.mortgaged) {
-      return { ok: false, error: '已按揭物業不可興建洋房' };
-    }
     if (active.position !== tileId) {
       return { ok: false, error: '需踩返此格先可加建洋房' };
     }
@@ -2798,10 +4035,14 @@ export class GameRoom {
           kind: 'shield',
           summary: '已使用免租金牌',
         });
-        this.setToast(`${active.name} 使用「免租金牌」，豁免 ${tile.name} 租金 ${formatHKD(rent)}！`, 'emerald');
+        this.showRentWaivedBanner(active, owner ?? null, tile.name, () => {
+          this.finishOrRepeatTurn(active);
+        });
+        return { ok: true };
       } else {
-        this.applyCashDelta(active.id, -rent, `租金 (${tile.name})`, tile.id);
-        if (owner) this.applyCashDelta(owner.id, rent, `收租 (${tile.name})`, tile.id);
+        if (this.chargePlayerOrEnterDebt(active, rent, owner?.id ?? null, '租金', tile.id, 'advance_turn')) {
+          return { ok: true };
+        }
         this.setLandingFeedback({
           playerId: active.id,
           playerName: active.name,
@@ -2814,11 +4055,11 @@ export class GameRoom {
           kind: 'rent',
           summary: '繳付租金',
         });
-        this.setToast(`${active.name} 保留免租金牌，向 ${owner?.name ?? '地主'} 繳付 ${tile.name} 租金 ${formatHKD(rent)}`, 'crimson');
-        if (this.checkBankruptcy(active)) return { ok: true };
+        this.showRentCashBanner(active, owner ?? null, tile.name, rent, () => {
+          this.finishOrRepeatTurn(active);
+        });
+        return { ok: true };
       }
-      this.finishOrRepeatTurn(active);
-      return { ok: true };
     }
 
     if (action.type === 'TAX_WAIVER_CHOICE') {
@@ -2839,7 +4080,9 @@ export class GameRoom {
         });
         this.setToast(`${active.name} 使用「差餉豁免書」，免繳 ${tile.name} ${formatHKD(tax)}！`, 'emerald');
       } else {
-        this.applyCashDelta(active.id, -tax, tile.name, tile.id);
+        if (this.chargePlayerOrEnterDebt(active, tax, null, '稅項', tile.id, 'advance_turn')) {
+          return { ok: true };
+        }
         this.setLandingFeedback({
           playerId: active.id,
           playerName: active.name,
@@ -2851,7 +4094,6 @@ export class GameRoom {
           summary: '繳納庫房稅項',
         });
         this.setToast(`${active.name} 保留豁免書，照繳 ${tile.name} ${formatHKD(tax)}`, 'crimson');
-        if (this.checkBankruptcy(active)) return { ok: true };
       }
       this.finishOrRepeatTurn(active);
       return { ok: true };
@@ -2907,7 +4149,7 @@ export class GameRoom {
 
     if (action.type === 'BUILD_OR_END') {
       const prop = this.state.properties[tile.id];
-      if (!useVoucher || !prop || prop.ownerId !== active.id || prop.houses >= 5 || prop.mortgaged || this.state.upgradedThisLanding) {
+      if (!useVoucher || !prop || prop.ownerId !== active.id || prop.houses >= 5 || this.state.upgradedThisLanding) {
         this.finishOrRepeatTurn(active);
         return { ok: true };
       }
@@ -2967,8 +4209,31 @@ export class GameRoom {
     }, 1100);
   }
 
+  private checkStarVictory(): boolean {
+    if (this.state.phase === 'GAME_OVER' || this.state.pendingDebt) return false;
+    const starWinner = this.state.players.find(
+      (p) => !p.isBankrupt && (p.stars ?? 0) >= TARGET_STARS_TO_WIN
+    );
+    if (!starWinner) return false;
+
+    this.clearAllTimers();
+    this.state.pendingAction = null;
+    this.state.pendingPathChoice = null;
+    this.state.auction = null;
+    this.state.marketSession = null;
+    this.state.phase = 'GAME_OVER';
+    this.state.winnerId = starWinner.id;
+    this.state.winReason = 'STARS';
+    this.state.starStation = null;
+    this.state.starRespawnDay = null;
+    this.state.turnExpiresAt = null;
+    this.broadcast();
+    return true;
+  }
+
   private finishOrRepeatTurn(_player: PlayerState): void {
     this.clearAllTimers();
+    if (this.checkStarVictory()) return;
     if (this.state.pendingExtraRoll) {
       this.state.pendingExtraRoll = false;
       this.enterWaitingRoll();
@@ -2989,6 +4254,7 @@ export class GameRoom {
     if (alive.length <= 1) {
       this.state.phase = 'GAME_OVER';
       this.state.winnerId = alive[0]?.id ?? null;
+      this.state.winReason = 'BANKRUPTCY';
       this.state.turnExpiresAt = null;
       if (alive[0]) {
         this.setToast(`恭喜 ${alive[0].name} 成為新一代香港大亨！`, 'gold');
@@ -2996,6 +4262,7 @@ export class GameRoom {
       this.broadcast();
       return;
     }
+    if (this.checkStarVictory()) return;
 
     const totalPlayers = this.state.players.length;
     const prevIdx = this.state.currentTurnIndex;
@@ -3013,10 +4280,13 @@ export class GameRoom {
     const nextPlayer = this.state.players[nextIdx];
 
     if (completedFullRound) {
-      // 1. Advance Calendar by 1 Day
+      // 1. Advance Calendar by 1 Day + Target Station Daily Rollover
       this.state.dayNumber += 1;
       this.state.weekNumber = Math.floor((this.state.dayNumber - 1) / 7) + 1;
       this.state.dayOfWeek = ((this.state.dayNumber - 1) % 7) + 1;
+      const rolloverNote = this.rolloverTargetStationForDays(1);
+      const starSpawnNote = this.checkAndSpawnStarForDay();
+      const daySubNote = [starSpawnNote, rolloverNote].filter(Boolean).join('｜') || undefined;
 
       // Clear expired insider tips
       for (const p of this.state.players) {
@@ -3033,24 +4303,39 @@ export class GameRoom {
       }
 
       // 3. Monday Pre-Market Payout (Week 2+ only) + Collective Market Open Phase
+      // Strict sequence: DayTransitionBanner (1.8s) -> private monday_payout (1.8s) -> MARKET_SESSION (75s)
       if (sched.isMondayMarketDay) {
-        const payoutToast = this.runWeeklyMondayPayout();
-        this.startMarketSession(payoutToast ?? undefined);
+        const payouts = this.runWeeklyMondayPayout();
+        this.triggerDayTransitionPause(() => {
+          this.showMondayPayoutBanners(
+            payouts,
+            () => {
+              this.startMarketSession();
+            },
+            starSpawnNote
+          );
+        }, daySubNote);
         return;
       }
 
       // 4. Scheduled Saturday Auction Day
       if (sched.isAuctionDay) {
-        this.startScheduledSaturdayAuction();
+        this.triggerDayTransitionPause(() => {
+          this.startScheduledSaturdayAuction();
+        }, daySubNote);
         return;
       }
 
-      // Broadcast Daily Banner Event
-      if (this.state.dayOfWeek === 7) {
-        this.setToast(`第 ${this.state.weekNumber} 週 · 星期日 — 週末休市日`, 'neutral');
-      } else {
-        this.setToast(`第 ${this.state.weekNumber} 週 · ${sched.dayLabel} — 港股走勢更新`, 'neutral');
-      }
+      // Broadcast Daily Banner Event after 1.8s pause
+      this.triggerDayTransitionPause(() => {
+        if (this.state.dayOfWeek === 7) {
+          this.setToast(`W${this.state.weekNumber} 週日 · 休市`, 'neutral');
+        } else {
+          this.setToast(`W${this.state.weekNumber} ${sched.dayLabel} · 港股更新`, 'neutral');
+        }
+        this.enterWaitingRoll();
+      }, daySubNote);
+      return;
     } else {
       this.setToast(`輪到 ${nextPlayer.name} 的回合`, 'neutral');
     }
@@ -3058,17 +4343,358 @@ export class GameRoom {
     this.enterWaitingRoll();
   }
 
-  private checkBankruptcy(player: PlayerState): boolean {
-    if (player.cash >= 0) return false;
+  // =========================================================================
+  // MANUAL DEBT & LIQUIDATION FLOW (pendingDebt / DEBT_RESOLUTION)
+  // =========================================================================
+
+  public chargePlayerOrEnterDebt(
+    player: PlayerState,
+    amount: number,
+    creditorId: string | null,
+    reason: string,
+    tileId?: number,
+    continueAction: 'advance_turn' | 'resume_turn' = 'advance_turn'
+  ): boolean {
+    if (amount <= 0) return false;
+    if (player.cash >= amount) {
+      this.applyCashDelta(player.id, -amount, reason, tileId);
+      if (creditorId) {
+        this.applyCashDelta(creditorId, amount, `收取${reason}`, tileId);
+      }
+      return false;
+    }
+
+    const maxLiq = this.getMaxLiquidationValue(player);
+    if (player.cash + maxLiq < amount) {
+      // Truly insolvent: liquidate everything, transfer capped actualAvailableCash to creditor (no phantom cash)
+      this.executeBankruptcy(player, creditorId);
+      return true;
+    }
+
+    // Solvent after liquidation: enter manual pendingDebt without pushing cash negative or paying creditor yet
+    this.clearAllTimers();
+    this.state.pendingAction = null;
+    this.state.pendingPathChoice = null;
+    this.state.turnExpiresAt = null;
+    this.state.pendingDebt = {
+      debtorId: player.id,
+      amountOwed: amount,
+      creditorId,
+      reason,
+      deadlineAt: Date.now() + 90_000,
+      raisedCash: 0,
+      continueAction,
+    };
+    this.setToast(`${player.name} 需籌資 ${formatHKD(amount)}（${reason}）`, 'crimson');
+    this.armDebtTimer();
+    this.broadcast();
+    return true;
+  }
+
+  private armDebtTimer(): void {
+    if (this.debtTimer) {
+      clearTimeout(this.debtTimer);
+      this.debtTimer = null;
+    }
+    const debt = this.state.pendingDebt;
+    if (!debt) return;
+    const debtor = this.state.players.find((p) => p.id === debt.debtorId);
+    const delay =
+      !debtor || debtor.isBot || debtor.isAutoPlay || !debtor.connected
+        ? 900
+        : Math.max(500, debt.deadlineAt - Date.now());
+    this.debtTimer = setTimeout(() => {
+      this.autoResolveDebtFallback();
+    }, delay);
+  }
+
+  public executeBankruptcy(player: PlayerState, creditorId: string | null): void {
+    if (this.debtTimer) {
+      clearTimeout(this.debtTimer);
+      this.debtTimer = null;
+    }
+    const actualAvailableCash = Math.max(0, Math.round(player.cash + this.getMaxLiquidationValue(player)));
+    if (creditorId && actualAvailableCash > 0) {
+      const creditor = this.state.players.find((p) => p.id === creditorId && !p.isBankrupt);
+      if (creditor) {
+        this.applyCashDelta(creditor.id, actualAvailableCash, '破產清算受償');
+      }
+    }
     player.isBankrupt = true;
     player.cash = 0;
     player.holdings = {};
+    player.shortPositions = {};
     for (const [tileIdStr, prop] of Object.entries(this.state.properties)) {
       if (prop.ownerId === player.id) {
         delete this.state.properties[Number(tileIdStr)];
       }
     }
-    this.setToast(`${player.name} 資不抵債宣佈破產！`, 'crimson');
+    this.state.pendingDebt = null;
+    this.state.pendingAction = null;
+    this.state.pendingPathChoice = null;
+    this.setToast(`${player.name} 破產出局`, 'crimson');
+    this.advanceToNextPlayer();
+  }
+
+  public debtSellStock(playerId: string, stockCode: string, qty: number): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無需籌資' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    if (player.cash >= debt.amountOwed) return { ok: false, error: '現金已補足，請按清償繼續' };
+
+    const holding = player.holdings[stockCode];
+    const stock = this.state.stocks[stockCode];
+    if (!holding || !stock || holding.shares <= 0) return { ok: false, error: '無持股可賣' };
+    const sellQty = Math.min(holding.shares, Math.max(1, Math.floor(qty)));
+    const proceeds = Math.round(sellQty * stock.price);
+
+    if (holding.shares - sellQty <= 0) delete player.holdings[stockCode];
+    else player.holdings[stockCode] = { shares: holding.shares - sellQty, avgCost: holding.avgCost };
+
+    debt.raisedCash += proceeds;
+    this.applyCashDelta(player.id, proceeds, `賣出 ${stockCode} ${sellQty}股`);
+    this.setToast(`${player.name} 籌資 +${formatHKD(proceeds)}`, 'neutral');
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public debtCloseShort(playerId: string, stockCode: string, qty: number): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無需籌資' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    if (player.cash >= debt.amountOwed) return { ok: false, error: '現金已補足，請按清償繼續' };
+
+    const pos = player.shortPositions?.[stockCode];
+    const stock = this.state.stocks[stockCode];
+    if (!pos || !stock || pos.shares <= 0) return { ok: false, error: '無空倉可平' };
+    const closeQty = Math.min(pos.shares, Math.max(1, Math.floor(qty)));
+    const payout = Math.max(0, Math.round((2 * pos.avgEntryPrice - stock.price) * closeQty));
+
+    if (pos.shares - closeQty <= 0 && player.shortPositions) delete player.shortPositions[stockCode];
+    else if (player.shortPositions) {
+      player.shortPositions[stockCode] = { shares: pos.shares - closeQty, avgEntryPrice: pos.avgEntryPrice };
+    }
+
+    debt.raisedCash += payout;
+    this.applyCashDelta(player.id, payout, `平空 ${stockCode} ${closeQty}股`);
+    this.setToast(`${player.name} 籌資 +${formatHKD(payout)}`, 'neutral');
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public debtSellHouse(playerId: string, tileId: number): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無需籌資' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    if (player.cash >= debt.amountOwed) return { ok: false, error: '現金已補足，請按清償繼續' };
+
+    const prop = this.state.properties[tileId];
+    const tile = getTileById(tileId);
+    if (!prop || prop.ownerId !== playerId || prop.houses <= 0 || !tile) {
+      return { ok: false, error: '無可拆除洋房' };
+    }
+    prop.houses -= 1;
+    const refund = Math.floor((tile.houseCost ?? 500) * 0.5);
+    debt.raisedCash += refund;
+    this.applyCashDelta(player.id, refund, `拆樓 ${tile.name}`, tileId);
+    this.setToast(`${player.name} 拆樓 ${tile.name} +${formatHKD(refund)}`, 'neutral');
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public sellProperty(playerId: string, tileId: number): { ok: boolean; error?: string } {
+    if (this.isDayTransitionActive()) return { ok: false, error: '換日過場中' };
+    if (this.state.phase === 'AUCTION' || this.state.phase === 'GAME_OVER' || this.state.phase === 'LOBBY') {
+      return { ok: false, error: '目前無法賣地' };
+    }
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+
+    // If in pendingDebt for this player, delegate to debtSellProperty (enforces exploit lock)
+    if (this.state.pendingDebt) {
+      if (this.state.pendingDebt.debtorId === playerId) {
+        return this.debtSellProperty(playerId, tileId);
+      }
+      return { ok: false, error: '籌資清償進行中' };
+    }
+
+    const active = this.getActivePlayer();
+    if (!active || active.id !== playerId) {
+      return { ok: false, error: '非本回合' };
+    }
+
+    const prop = this.state.properties[tileId];
+    const tile = getTileById(tileId);
+    if (!prop || prop.ownerId !== playerId || !tile) {
+      return { ok: false, error: '你未持有此物業' };
+    }
+
+    const payout = getPropertyResaleValue(tile, prop.houses);
+    delete this.state.properties[tileId];
+    this.applyCashDelta(player.id, payout, `賣回 ${tile.name}`, tileId);
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public debtSellProperty(playerId: string, tileId: number): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無需籌資' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    if (player.cash >= debt.amountOwed) return { ok: false, error: '現金已補足，請按清償繼續' };
+
+    const prop = this.state.properties[tileId];
+    const tile = getTileById(tileId);
+    if (!prop || prop.ownerId !== playerId || !tile) {
+      return { ok: false, error: '無法賣回此物業' };
+    }
+
+    const val = getPropertyResaleValue(tile, prop.houses);
+    delete this.state.properties[tileId];
+    debt.raisedCash += val;
+    this.applyCashDelta(player.id, val, `賣回 ${tile.name}`, tileId);
+    this.broadcast();
+    return { ok: true };
+  }
+
+  public debtSettle(playerId: string): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無需清償' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    if (player.cash < debt.amountOwed) return { ok: false, error: '現金尚未補足' };
+
+    if (this.debtTimer) {
+      clearTimeout(this.debtTimer);
+      this.debtTimer = null;
+    }
+    this.applyCashDelta(player.id, -debt.amountOwed, `清償${debt.reason}`);
+    const creditor = debt.creditorId
+      ? this.state.players.find((p) => p.id === debt.creditorId) ?? null
+      : null;
+    if (creditor) {
+      this.applyCashDelta(creditor.id, debt.amountOwed, `收取${debt.reason}`);
+    }
+    const continueAction = debt.continueAction;
+    this.state.pendingDebt = null;
+
+    const resume = () => {
+      if (continueAction === 'resume_turn') {
+        this.enterWaitingRoll();
+      } else {
+        this.finishOrRepeatTurn(player);
+      }
+    };
+
+    if (creditor) {
+      this.showRentCashBanner(player, creditor, debt.reason, debt.amountOwed, resume);
+    } else {
+      resume();
+    }
+    return { ok: true };
+  }
+
+  public debtDeclareBankrupt(playerId: string): { ok: boolean; error?: string } {
+    const debt = this.state.pendingDebt;
+    if (!debt || debt.debtorId !== playerId) return { ok: false, error: '目前無進行中的籌資' };
+    const player = this.state.players.find((p) => p.id === playerId && !p.isBankrupt);
+    if (!player) return { ok: false, error: '找不到玩家' };
+    this.executeBankruptcy(player, debt.creditorId);
+    return { ok: true };
+  }
+
+  public autoResolveDebtFallback(): void {
+    const debt = this.state.pendingDebt;
+    if (!debt) return;
+    const player = this.state.players.find((p) => p.id === debt.debtorId && !p.isBankrupt);
+    if (!player) {
+      this.state.pendingDebt = null;
+      return;
+    }
+
+    // Waterfall: 1) long stocks -> 2) short positions -> 3) houses -> 4) sell whole property back to bank
+    for (const [code, h] of Object.entries({ ...player.holdings })) {
+      if (player.cash >= debt.amountOwed) break;
+      if (h.shares > 0) this.debtSellStock(player.id, code, h.shares);
+    }
+    for (const [code, s] of Object.entries({ ...(player.shortPositions ?? {}) })) {
+      if (player.cash >= debt.amountOwed) break;
+      if (s.shares > 0) this.debtCloseShort(player.id, code, s.shares);
+    }
+    for (const prop of Object.values(this.state.properties)) {
+      if (player.cash >= debt.amountOwed) break;
+      while (prop.ownerId === player.id && prop.houses > 0 && player.cash < debt.amountOwed) {
+        this.debtSellHouse(player.id, prop.tileId);
+      }
+    }
+    for (const prop of Object.values({ ...this.state.properties })) {
+      if (player.cash >= debt.amountOwed) break;
+      if (prop.ownerId === player.id) {
+        this.debtSellProperty(player.id, prop.tileId);
+      }
+    }
+
+    if (player.cash >= debt.amountOwed) {
+      this.debtSettle(player.id);
+    } else {
+      this.executeBankruptcy(player, debt.creditorId);
+    }
+  }
+
+  public getMaxLiquidationValue(player: PlayerState): number {
+    let total = 0;
+    // 1. Long stocks
+    for (const [code, h] of Object.entries(player.holdings ?? {})) {
+      if (!h || h.shares <= 0) continue;
+      const price = this.state.stocks[code]?.price ?? h.avgCost;
+      total += Math.round(h.shares * price);
+    }
+    // 2. Short equity (100% cash-collateralized)
+    total += this.getShortEquity(player);
+    // 3. Owned properties resale value (land + built houses, no double-counting)
+    for (const prop of Object.values(this.state.properties)) {
+      if (prop.ownerId !== player.id) continue;
+      const tile = getTileById(prop.tileId);
+      total += getPropertyResaleValue(tile, prop.houses);
+    }
+    return total;
+  }
+
+  private checkBankruptcy(player: PlayerState): boolean {
+    // Exact $0 cash with no unpaid debt is 100% alive
+    if (player.cash >= 0) return false;
+    // If player still holds liquefiable assets, route into manual pendingDebt instead of instant death
+    const shortfall = Math.abs(player.cash);
+    const maxLiq = this.getMaxLiquidationValue(player);
+    if (maxLiq >= shortfall && !this.state.pendingDebt) {
+      player.cash = 0;
+      this.state.pendingDebt = {
+        debtorId: player.id,
+        amountOwed: shortfall,
+        creditorId: null,
+        reason: '債務',
+        deadlineAt: Date.now() + 90_000,
+        raisedCash: 0,
+        continueAction: 'advance_turn',
+      };
+      this.setToast(`${player.name} 需籌資 ${formatHKD(shortfall)}`, 'crimson');
+      this.broadcast();
+      return false;
+    }
+    player.isBankrupt = true;
+    player.cash = 0;
+    player.holdings = {};
+    player.shortPositions = {};
+    for (const [tileIdStr, prop] of Object.entries(this.state.properties)) {
+      if (prop.ownerId === player.id) {
+        delete this.state.properties[Number(tileIdStr)];
+      }
+    }
+    this.state.pendingDebt = null;
+    this.setToast(`${player.name} 破產出局`, 'crimson');
     this.advanceToNextPlayer();
     return true;
   }
@@ -3099,11 +4725,8 @@ export class GameRoom {
     }
 
     if (tile.type === 'property' && tile.rents && tile.colorGroup) {
-      if (prop.houses > 0) {
-        return tile.rents[Math.min(prop.houses, 5)];
-      }
       const hasMonopoly = this.ownsColorGroup(prop.ownerId, tile.colorGroup);
-      return hasMonopoly ? tile.rents[0] * 2 : tile.rents[0];
+      return getPropertyRent(tile, prop.houses, hasMonopoly);
     }
 
     return 0;
@@ -3125,13 +4748,9 @@ export class GameRoom {
     this.state.recentDeltas = [...this.state.recentDeltas.slice(-9), event];
   }
 
-  private setToast(message: string, tone: ToastEvent['tone']): void {
-    this.state.lastToast = {
-      id: randomId('ts'),
-      message,
-      tone,
-      timestamp: Date.now(),
-    };
+  private setToast(_message: string, _tone: ToastEvent['tone']): void {
+    // Non-stock general toasts & live feed logs disabled; only public 股價快訊 (stockFlashes) are emitted.
+    this.state.lastToast = null;
   }
 
   private broadcast(): void {
@@ -3159,8 +4778,8 @@ export class GameRoom {
           return { ok: true, message: '已清除鎖定骰點' };
         }
         const n = Math.floor(Number(val));
-        if (!Number.isInteger(n) || n < 1 || n > 6) {
-          return { ok: false, error: '骰點必須為 1–6' };
+        if (!Number.isInteger(n) || n < 1 || n > 12) {
+          return { ok: false, error: '骰點必須為 1–12' };
         }
         this.state.forcedNextRoll = n;
         this.broadcast();
@@ -3229,9 +4848,13 @@ export class GameRoom {
           targetDay = this.state.dayNumber + delta;
         }
 
+        const deltaDays = Math.max(1, targetDay - this.state.dayNumber);
         this.state.dayNumber = targetDay;
         this.state.weekNumber = Math.floor((targetDay - 1) / 7) + 1;
         this.state.dayOfWeek = ((targetDay - 1) % 7) + 1;
+        const rolloverNote = this.rolloverTargetStationForDays(deltaDays);
+        const starSpawnNote = this.checkAndSpawnStarForDay();
+        const daySubNote = [starSpawnNote, rolloverNote].filter(Boolean).join('｜') || undefined;
 
         for (const p of this.state.players) {
           if (p.insiderTip && p.insiderTip.targetDay < this.state.dayNumber) {
@@ -3244,16 +4867,28 @@ export class GameRoom {
           this.tickStockMarket();
         }
         if (sched.isMondayMarketDay) {
-          const payoutToast = this.runWeeklyMondayPayout();
-          this.startMarketSession(payoutToast ?? undefined);
+          const payouts = this.runWeeklyMondayPayout();
+          this.triggerDayTransitionPause(() => {
+            this.showMondayPayoutBanners(
+              payouts,
+              () => {
+                this.startMarketSession();
+              },
+              starSpawnNote
+            );
+          }, daySubNote);
           return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · 星期一（開市）` };
         }
         if (sched.isAuctionDay) {
-          this.startScheduledSaturdayAuction();
+          this.triggerDayTransitionPause(() => {
+            this.startScheduledSaturdayAuction();
+          }, daySubNote);
           return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · 星期六（拍賣日）` };
         }
-        this.setToast(`[QA] 已跳至第 ${this.state.weekNumber} 週 · ${sched.dayLabel}`, 'gold');
-        this.enterWaitingRoll();
+        this.triggerDayTransitionPause(() => {
+          this.setToast(`[QA] W${this.state.weekNumber} · ${sched.dayLabel}`, 'gold');
+          this.enterWaitingRoll();
+        }, daySubNote);
         return { ok: true, message: `已跳至第 ${this.state.weekNumber} 週 · ${sched.dayLabel}` };
       }
 
@@ -3288,6 +4923,7 @@ export class GameRoom {
         st.price = candle.close;
         st.candles = [...(st.candles ?? []).slice(-23), candle];
         st.history = st.candles.map((c) => c.close);
+        this.autoLiquidateShorts();
         this.setToast(
           `[QA] ${st.code} ${st.name} 調整 ${pct > 0 ? '+' : ''}${Math.round(pct * 100)}% → ${formatHKD(st.price)}`,
           pct > 0 ? 'emerald' : 'crimson'
@@ -3489,19 +5125,11 @@ export class GameRoom {
           payload.houses !== undefined
             ? Math.max(0, Math.min(5, Math.floor(Number(payload.houses))))
             : existing?.houses ?? 0;
-        const nextMortgaged =
-          payload.mortgaged !== undefined ? Boolean(payload.mortgaged) : existing?.mortgaged ?? false;
-
         this.state.properties[tileId] = {
           tileId,
           ownerId: nextOwnerId,
           houses: tile.type === 'property' ? nextHouses : 0,
-          mortgaged: nextMortgaged,
         };
-        this.setToast(
-          `[QA] 「${tile.name}」已設為 ${owner.name}（Lv.${nextHouses}${nextMortgaged ? ' · 已按揭' : ''}）`,
-          'gold'
-        );
         this.broadcast();
         return { ok: true, message: `${tile.name} 已更新` };
       }
@@ -3575,13 +5203,62 @@ export class GameRoom {
         return { ok: true, message: '已強制結算當前拍賣' };
       }
 
+      case 'START_DUEL': {
+        const activePlayers = this.state.players.filter((p) => !p.isBankrupt);
+        if (activePlayers.length < 2) {
+          return { ok: false, error: '至少需要 2 位未破產玩家' };
+        }
+        const challengerId = String(payload.challengerId ?? activePlayers[0].id);
+        const challenger = activePlayers.find((p) => p.id === challengerId) ?? activePlayers[0];
+        const opponent =
+          activePlayers.find((p) => p.id === String(payload.opponentId ?? '')) ??
+          activePlayers.find((p) => p.id !== challenger.id)!;
+        const rawGame = payload.gameId;
+        const gameId: DuelGameId | 'RANDOM' =
+          rawGame === 'RANDOM' || !rawGame
+            ? 'RANDOM'
+            : isValidDuelGameId(rawGame)
+              ? rawGame
+              : 'RANDOM';
+        const rawStage = String(payload.startStage ?? 'OFFER');
+        const startStage = (
+          ['OFFER', 'PENDING_RESPONSE', 'ROULETTE', 'PRACTICE', 'PLAYING'].includes(rawStage)
+            ? rawStage
+            : 'OFFER'
+        ) as 'OFFER' | 'PENDING_RESPONSE' | 'ROULETTE' | 'PRACTICE' | 'PLAYING';
+        const rawAi = String(payload.aiBehavior ?? 'AUTO');
+        const aiBehavior = (
+          ['AUTO', 'ACCEPT', 'DECLINE'].includes(rawAi) ? rawAi : 'AUTO'
+        ) as 'AUTO' | 'ACCEPT' | 'DECLINE';
+        const stake = Number(payload.stake ?? 300);
+
+        this.pendingDuelResume = null;
+        this.duelController.qaStartDuel({
+          challengerId: challenger.id,
+          opponentId: opponent.id,
+          tileId: challenger.position,
+          gameId,
+          stake,
+          startStage,
+          aiBehavior,
+          remainingSteps: 0,
+        });
+        return { ok: true, message: `已啟動決鬥測試 (${gameId === 'RANDOM' ? '隨機轉盤' : gameId} · ${startStage})` };
+      }
+
       default:
         return { ok: false, error: '未知的 QA 指令' };
     }
   }
 
   public destroy(): void {
+    if (this.dayTransitionTimer) {
+      clearTimeout(this.dayTransitionTimer);
+      this.dayTransitionTimer = null;
+    }
+    this.clearCashBanners();
     this.clearAllTimers();
+    this.duelController.clearAllTimers();
     for (const t of this.lobbyDisconnectTimers.values()) {
       clearTimeout(t);
     }
@@ -3600,6 +5277,8 @@ export class RoomManager {
   public createRoom(host: {
     name: string;
     emblem: PawnEmblem;
+    mascotId?: unknown;
+    accentColor?: unknown;
     socketId: string;
     turnDurationMs?: number;
   }): { room: GameRoom; playerId: string } {
@@ -3610,7 +5289,14 @@ export class RoomManager {
     const playerId = randomId('p');
     const room = new GameRoom(
       code,
-      { id: playerId, name: host.name, emblem: host.emblem, socketId: host.socketId },
+      {
+        id: playerId,
+        name: host.name,
+        emblem: host.emblem,
+        mascotId: host.mascotId,
+        accentColor: host.accentColor,
+        socketId: host.socketId,
+      },
       this.onBroadcast,
       host.turnDurationMs ?? TURN_DURATION_MS,
       (emptyRoomId) => {

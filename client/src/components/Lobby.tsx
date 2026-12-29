@@ -1,25 +1,66 @@
-import React, { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Banknote,
   Bot,
   Check,
+  ChevronUp,
+  ChevronsUp,
   Copy,
-  Gavel,
+  Crosshair,
+  HelpCircle,
   Link2,
+  Palette,
   Play,
   Plus,
   RotateCcw,
-  ShieldCheck,
+  Star,
   Trash2,
-  TrendingUp,
   UserMinus,
   Users,
   WifiOff,
+  X,
 } from 'lucide-react';
-import { PAWN_PRESETS } from '@shared/boardData';
-import { PawnEmblem, RoomState } from '@shared/types';
+import {
+  MASCOT_COLORS,
+  MASCOT_PRESETS,
+  PAWN_PRESETS,
+  STAR_FIRST_SPAWN_DAY,
+  STAR_RESPAWN_COOLDOWN_DAYS,
+  TARGET_STARS_TO_WIN,
+  getMascotLabel,
+  isValidMascotId,
+  normalizeAccentColor,
+  resolvePlayerMascotId,
+} from '@shared/boardData';
+import { MascotId, PawnEmblem, RoomState } from '@shared/types';
 import { PendingReconnectSession } from '../hooks/useSocket';
 import { BauhiniaWatermark, ChessPawnSvg } from './SvgIcons';
+import { RemoteCursorMapRef, TycoonMascot } from './TycoonMascot';
+
+const MASCOT_PREF_KEY = 'hk_monopoly_mascot_pref_v1';
+
+function loadSavedMascotPref(): { mascotId: MascotId; accentColor: string } {
+  try {
+    const raw = localStorage.getItem(MASCOT_PREF_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { mascotId?: unknown; accentColor?: unknown };
+      const mascotId = isValidMascotId(parsed.mascotId) ? parsed.mascotId : 'tycoon';
+      const accentColor = normalizeAccentColor(parsed.accentColor) ?? MASCOT_COLORS[0].hex;
+      return { mascotId, accentColor };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { mascotId: 'tycoon', accentColor: MASCOT_COLORS[0].hex };
+}
+
+function saveMascotPref(mascotId: MascotId, accentColor: string): void {
+  try {
+    localStorage.setItem(MASCOT_PREF_KEY, JSON.stringify({ mascotId, accentColor }));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface LobbyProps {
   connected: boolean;
@@ -27,11 +68,14 @@ interface LobbyProps {
   playerId: string | null;
   pendingReconnect: PendingReconnectSession | null;
   error: string | null;
-  onCreateRoom: (name: string, emblem: PawnEmblem) => void;
-  onJoinRoom: (roomId: string, name: string, emblem: PawnEmblem) => void;
+  remoteCursorsRef?: RemoteCursorMapRef;
+  onEmitCursorLook?: (nx: number, ny: number) => void;
+  onCreateRoom: (name: string, emblem: PawnEmblem, mascotId?: MascotId, accentColor?: string) => void;
+  onJoinRoom: (roomId: string, name: string, emblem?: PawnEmblem, mascotId?: MascotId, accentColor?: string) => void;
   onReconnect: () => void;
   onDismissReconnect: () => void;
   onSelectEmblem: (emblem: PawnEmblem) => void;
+  onSelectMascot: (opts: { targetPlayerId?: string; mascotId?: MascotId; accentColor?: string }) => void;
   onAddBot: () => void;
   onKickPlayer: (targetId: string) => void;
   onStartGame: () => void;
@@ -184,20 +228,322 @@ export const Lobby: React.FC<LobbyProps> = ({
   playerId,
   pendingReconnect,
   error,
+  remoteCursorsRef,
+  onEmitCursorLook,
   onCreateRoom,
   onJoinRoom,
   onReconnect,
   onDismissReconnect,
   onSelectEmblem,
+  onSelectMascot,
   onAddBot,
   onKickPlayer,
   onStartGame,
   onLeave,
 }) => {
+  const initialPref = loadSavedMascotPref();
   const [name, setName] = useState('');
   const [roomCode, setRoomCode] = useState('');
   const [emblem, setEmblem] = useState<PawnEmblem>('crown');
+  const [mascotId, setMascotId] = useState<MascotId>(initialPref.mascotId);
+  const [accentColor, setAccentColor] = useState<string>(initialPref.accentColor);
+  const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [winRulesOpen, setWinRulesOpen] = useState(false);
+  const winRulesRef = useRef<HTMLDivElement | null>(null);
+
+  // Two-page vertical curtain state: 0 = Full-Screen Cover, 1 = Entry Salon
+  const [page, setPage] = useState<0 | 1>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('room')) return 1;
+    }
+    return 0;
+  });
+  const [isDragging, setIsDragging] = useState(false);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  const curtainRef = useRef<HTMLDivElement | null>(null);
+  const page2Ref = useRef<HTMLDivElement | null>(null);
+  const wheelCooldownRef = useRef<number>(0);
+  const didDragRef = useRef<boolean>(false);
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    originPage: 0 | 1;
+    startY: number;
+    lastY: number;
+    lastTime: number;
+    velocityY: number;
+    currentDy: number;
+  }>({
+    active: false,
+    pointerId: -1,
+    originPage: 0,
+    startY: 0,
+    lastY: 0,
+    lastTime: 0,
+    velocityY: 0,
+    currentDy: 0,
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setPrefersReducedMotion(mq.matches);
+    const handler = (ev: MediaQueryListEvent) => setPrefersReducedMotion(ev.matches);
+    mq.addEventListener?.('change', handler);
+    return () => mq.removeEventListener?.('change', handler);
+  }, []);
+
+  // Skip Page 1 automatically when entering a room or when a reconnect banner is detected
+  useEffect(() => {
+    if ((roomState && playerId) || pendingReconnect) {
+      setPage(1);
+    }
+  }, [roomState, playerId, pendingReconnect]);
+
+  // Apply inert attribute to offscreen curtain page so Tab focus never hits hidden controls
+  useEffect(() => {
+    const cEl = curtainRef.current;
+    const p2El = page2Ref.current;
+    if (cEl) {
+      if (page === 1 && !isDragging) cEl.setAttribute('inert', '');
+      else cEl.removeAttribute('inert');
+    }
+    if (p2El) {
+      if (page === 0 && !isDragging) p2El.setAttribute('inert', '');
+      else p2El.removeAttribute('inert');
+    }
+    return () => {
+      cEl?.removeAttribute('inert');
+      p2El?.removeAttribute('inert');
+    };
+  }, [page, isDragging, roomState, playerId]);
+
+  const applyCurtainProgress = useCallback(
+    (progress: number, immediate: boolean) => {
+      // progress: 0 = Page 1 fully covering, 1 = Page 1 fully lifted offscreen revealing Page 2
+      const clamped = Math.max(-0.08, Math.min(1, progress));
+      const curtainEl = curtainRef.current;
+      const p2El = page2Ref.current;
+      const transition = immediate
+        ? 'none'
+        : prefersReducedMotion
+          ? 'opacity 180ms ease'
+          : 'transform 650ms cubic-bezier(0.22, 1, 0.36, 1), opacity 500ms ease';
+
+      if (curtainEl) {
+        curtainEl.style.transition = transition;
+        if (prefersReducedMotion && !immediate) {
+          curtainEl.style.transform = clamped >= 0.5 ? 'translate3d(0, -100%, 0)' : 'translate3d(0, 0, 0)';
+          curtainEl.style.opacity = clamped >= 0.5 ? '0' : '1';
+        } else {
+          curtainEl.style.transform = `translate3d(0, ${-clamped * 100}%, 0)`;
+          curtainEl.style.opacity = '1';
+        }
+      }
+      if (p2El) {
+        p2El.style.transition = transition;
+        const pNorm = Math.max(0, Math.min(1, clamped));
+        if (prefersReducedMotion) {
+          p2El.style.transform = 'translate3d(0, 0, 0) scale(1)';
+          p2El.style.opacity = pNorm >= 0.5 ? '1' : '0';
+        } else {
+          const scale = 0.96 + 0.04 * pNorm;
+          const ty = (1 - pNorm) * 20;
+          const op = 0.58 + 0.42 * pNorm;
+          p2El.style.transform = `translate3d(0, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+          p2El.style.opacity = op.toFixed(3);
+        }
+      }
+    },
+    [prefersReducedMotion]
+  );
+
+  // Sync visual position whenever settled page changes
+  useEffect(() => {
+    if (!isDragging) {
+      applyCurtainProgress(page, false);
+    }
+  }, [page, isDragging, applyCurtainProgress]);
+
+  const goToPage = useCallback((nextPage: 0 | 1) => {
+    wheelCooldownRef.current = Date.now() + 700;
+    setPage(nextPage);
+  }, []);
+
+  // Keyboard navigation (ArrowDown/PageDown on Page 1 -> Page 2; ArrowUp/PageUp on Page 2 -> Page 1)
+  useEffect(() => {
+    if (roomState && playerId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName ?? '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (page === 0 && (e.key === 'ArrowDown' || e.key === 'PageDown')) {
+        e.preventDefault();
+        goToPage(1);
+      } else if (page === 1 && (e.key === 'ArrowUp' || e.key === 'PageUp')) {
+        e.preventDefault();
+        goToPage(0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [page, roomState, playerId, goToPage]);
+
+  const handleWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (roomState && playerId) return;
+      const now = Date.now();
+      if (now < wheelCooldownRef.current) return;
+      if (page === 0 && e.deltaY > 18) {
+        goToPage(1);
+      } else if (page === 1 && e.deltaY < -18) {
+        // Only slide back to Page 1 if not scrolling inside a scrolled sub-container
+        let el = e.target as HTMLElement | null;
+        while (el && el !== e.currentTarget) {
+          if (el.scrollTop > 0) return;
+          el = el.parentElement;
+        }
+        goToPage(0);
+      }
+    },
+    [page, roomState, playerId, goToPage]
+  );
+
+  const isInteractiveTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(target.closest('input, textarea, button, a, [role="button"], [data-no-curtain-drag="true"]'));
+  };
+
+  const handleCurtainPointerDown = (e: React.PointerEvent<HTMLDivElement>, originPage: 0 | 1) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (originPage === 1 && isInteractiveTarget(e.target)) return;
+    // On Page 1, allow clicking top-right status or interactive controls, but still allow dragging from the bottom pull cue
+    if (originPage === 0 && e.target instanceof HTMLElement && e.target.closest('a, input')) return;
+
+    const now = performance.now();
+    didDragRef.current = false;
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      originPage,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: now,
+      velocityY: 0,
+      currentDy: 0,
+    };
+  };
+
+  const handleCurtainPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = dragStateRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+
+    const dy = e.clientY - st.startY;
+    const now = performance.now();
+    const dt = Math.max(1, now - st.lastTime);
+    st.velocityY = (e.clientY - st.lastY) / dt;
+    st.lastY = e.clientY;
+    st.lastTime = now;
+    st.currentDy = dy;
+
+    if (Math.abs(dy) > 6) {
+      if (!didDragRef.current) {
+        didDragRef.current = true;
+        setIsDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore pointer capture failure
+        }
+      }
+    } else {
+      return;
+    }
+
+    const vh = Math.max(300, window.innerHeight);
+    if (st.originPage === 0) {
+      // Dragging upward (dy < 0) moves curtain 1:1; dragging downward applies gentle rubber-band resistance
+      const progress = dy < 0 ? Math.min(1, -dy / vh) : -Math.min(0.06, (dy * 0.2) / vh);
+      applyCurtainProgress(progress, true);
+    } else {
+      // On Page 2: dragging downward (dy > 0) pulls Page 1 back down
+      if (dy > 0) {
+        const progress = Math.max(0, 1 - dy / vh);
+        applyCurtainProgress(progress, true);
+      }
+    }
+  };
+
+  const handleCurtainPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = dragStateRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+    st.active = false;
+
+    if (!didDragRef.current) return;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    const vh = Math.max(300, window.innerHeight);
+    const dy = st.currentDy;
+    const vy = st.velocityY; // px/ms
+
+    let targetPage: 0 | 1 = st.originPage;
+    if (st.originPage === 0) {
+      if (-dy >= vh * 0.22 || -vy > 0.45) {
+        targetPage = 1;
+      }
+    } else {
+      if (dy >= vh * 0.22 || vy > 0.45) {
+        targetPage = 0;
+      }
+    }
+
+    setIsDragging(false);
+    setPage(targetPage);
+    applyCurtainProgress(targetPage, false);
+    // Reset didDrag slightly after click phase so accidental click on pull cue is suppressed
+    setTimeout(() => {
+      didDragRef.current = false;
+    }, 60);
+  };
+
+  useEffect(() => {
+    if (!winRulesOpen) return;
+    const onPointerDown = (e: MouseEvent | TouchEvent) => {
+      if (winRulesRef.current && !winRulesRef.current.contains(e.target as Node)) {
+        setWinRulesOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWinRulesOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('touchstart', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [winRulesOpen]);
+
+  const handleLocalMascotChange = (nextMascot: MascotId) => {
+    setMascotId(nextMascot);
+    saveMascotPref(nextMascot, accentColor);
+  };
+
+  const handleLocalColorChange = (nextColor: string) => {
+    setAccentColor(nextColor);
+    saveMascotPref(mascotId, nextColor);
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -223,91 +569,132 @@ export const Lobby: React.FC<LobbyProps> = ({
   );
   const myPlayer = roomState?.players.find((p) => p.id === playerId);
 
-  return (
-    <div className="h-screen w-screen overflow-hidden salon-velvet-bg flex flex-col lg:flex-row">
-      {/* LEFT SHOWCASE (58% width) */}
-      <div className="relative flex-1 lg:flex-none lg:w-[58%] h-full flex flex-col justify-between p-8 sm:p-12 overflow-hidden">
-        {/* Top Salon Crest */}
-        <div className="relative z-10 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+  const statusBadge = (
+    <span className="inline-flex items-center gap-1.5 text-[11px] text-[#F4EFE6]/70 px-3 py-1 rounded-full border border-[#D4AF37]/30 bg-[#071B15]/85 backdrop-blur-md shadow-sm">
+      <span
+        className={`w-1.5 h-1.5 rounded-full ${
+          connected ? 'bg-[#34D399] shadow-[0_0_8px_#34D399]' : 'bg-[#F59E0B] animate-pulse'
+        }`}
+      />
+      <span>{connected ? '已連接伺服器' : '正在連接伺服器'}</span>
+    </span>
+  );
+
+  // WAITING ROOM: Full-viewport centered luxury salon (skips Page 1 automatically)
+  if (isInWaitingRoom && roomState) {
+    return (
+      <div key="waiting-room-view" className="relative h-[100dvh] w-screen overflow-hidden salon-velvet-bg flex flex-col">
+        {/* Ambient Radial Gold Glow */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 42%, rgba(212,175,55,0.12) 0%, rgba(14,42,34,0) 62%)',
+          }}
+        />
+
+        {/* Top Bar */}
+        <div className="relative z-20 shrink-0 flex items-center justify-between px-6 sm:px-10 py-4">
+          <div className="flex items-center gap-2.5">
             <div className="w-2 h-2 rounded-full bg-[#D4AF37] shadow-[0_0_10px_#D4AF37]" />
-            <span className="text-[11px] uppercase tracking-[0.34em] text-[#D4AF37]/90 font-semibold">
+            <span className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]/90 font-semibold">
               VICTORIA HARBOUR PRIVATE SALON
             </span>
           </div>
-          <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-[#F4EFE6]/60 px-3 py-1 rounded-full border border-[#D4AF37]/25 bg-[#081C16]/70">
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                connected ? 'bg-[#34D399] shadow-[0_0_8px_#34D399]' : 'bg-[#F59E0B] animate-pulse'
-              }`}
-            />
-            {connected ? '權威伺服器已連線' : '正在連線伺服器...'}
-          </span>
+          {statusBadge}
         </div>
 
-        {/* Center Editorial Title + 3D Miniature Showcase */}
-        <div className="relative z-10 my-auto flex flex-col items-center text-center">
-          <div className="text-[11px] sm:text-xs uppercase tracking-[0.42em] text-[#D4AF37]/85 font-semibold">
-            HONG KONG COLLECTOR&apos;S EDITION
-          </div>
-          <h1 className="font-serif-hk font-black text-5xl sm:text-6xl xl:text-7xl tracking-[0.24em] pl-[0.24em] text-gold-metallic mt-2 drop-shadow-[0_6px_28px_rgba(212,175,55,0.22)]">
-            香港大亨
-          </h1>
-          <div className="w-40 h-[1px] bg-gradient-to-r from-transparent via-[#D4AF37] to-transparent mt-3" />
+        {/* Centered Waiting Room Card */}
+        <div className="relative z-10 flex-1 min-h-0 flex items-center justify-center px-4 pb-6 overflow-y-auto luxury-scroll">
+          <div className="w-full max-w-[500px] glass-emerald rounded-2xl border border-[#D4AF37]/45 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_36px_rgba(212,175,55,0.12)] px-5 sm:px-7 py-5 space-y-3.5 my-auto">
+            <div className="flex items-end justify-between border-b border-[#D4AF37]/30 pb-3">
+              <div ref={winRulesRef} className="relative">
+                <div className="flex items-center gap-2">
+                  <h2 className="font-serif-hk font-black text-2xl text-[#F4EFE6]">
+                    等待入座
+                  </h2>
+                  <button
+                    type="button"
+                    aria-label="勝出條件"
+                    aria-expanded={winRulesOpen}
+                    title="勝出條件"
+                    onClick={() => setWinRulesOpen((v) => !v)}
+                    className={`w-6 h-6 rounded-full border flex items-center justify-center transition-all cursor-pointer ${
+                      winRulesOpen
+                        ? 'bg-[#D4AF37]/25 border-[#F5D77A] text-[#FFF6DC] shadow-[0_0_12px_rgba(245,215,122,0.4)]'
+                        : 'bg-[#071D17]/80 border-[#D4AF37]/50 text-[#D4AF37] hover:border-[#F5D77A] hover:text-[#FFF6DC] hover:shadow-[0_0_10px_rgba(212,175,55,0.3)]'
+                    }`}
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
-          {/* Live 3D Isometric Board & Skyline Showcase */}
-          <IsometricShowcase />
-        </div>
+                {/* Compact Luxury Win Conditions Popover */}
+                {winRulesOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="勝出條件"
+                    className="absolute left-0 top-full mt-2 z-50 w-[308px] sm:w-[330px] rounded-xl bg-[#051813]/98 border border-[#D4AF37]/75 shadow-[0_18px_50px_rgba(0,0,0,0.85),0_0_24px_rgba(212,175,55,0.18)] backdrop-blur-xl p-3.5 text-left"
+                  >
+                    <div className="flex items-center justify-between pb-2 mb-2.5 border-b border-[#D4AF37]/25">
+                      <span className="font-serif-hk font-black text-sm text-[#FCEBB6] tracking-wider">
+                        勝出條件
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="關閉"
+                        onClick={() => setWinRulesOpen(false)}
+                        className="w-5 h-5 rounded-full flex items-center justify-center text-[#F4EFE6]/55 hover:text-[#FCEBB6] hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
 
-        {/* Bottom Feature Pillars */}
-        <div className="relative z-10 grid grid-cols-3 gap-4 border-t border-[#D4AF37]/20 pt-5 max-w-xl mx-auto w-full">
-          <div className="flex items-center gap-2.5 text-xs text-[#F4EFE6]/75">
-            <ShieldCheck className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <div>
-              <div className="font-serif-hk font-bold text-[#F4EFE6]">權威同步</div>
-              <div className="text-[10px] text-[#F4EFE6]/50">實時斷線重連與托管</div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5 text-xs text-[#F4EFE6]/75">
-            <Gavel className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <div>
-              <div className="font-serif-hk font-bold text-[#F4EFE6]">香港拍賣廳</div>
-              <div className="text-[10px] text-[#F4EFE6]/50">10 秒實時公開競投</div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5 text-xs text-[#F4EFE6]/75">
-            <TrendingUp className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <div>
-              <div className="font-serif-hk font-bold text-[#F4EFE6]">港股交易所</div>
-              <div className="text-[10px] text-[#F4EFE6]/50">週一至五藍籌交易</div>
-            </div>
-          </div>
-        </div>
-      </div>
+                    <div className="space-y-2.5 text-[11.5px] leading-relaxed text-[#F4EFE6]/85">
+                      <div className="flex items-start gap-2">
+                        <Star className="w-3.5 h-3.5 fill-[#F5C542] text-[#F5C542] shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-serif-hk font-bold text-[#FFF6DC]">
+                            集齊 {TARGET_STARS_TO_WIN} 粒星
+                          </div>
+                          <p className="text-[11px] text-[#F4EFE6]/72 mt-0.5">
+                            第 {STAR_FIRST_SPAWN_DAY} 日起登場，停在「星星站」即得 +1 星（領走後冷卻 {STAR_RESPAWN_COOLDOWN_DAYS} 日），完成該步結算且未破產即勝出。
+                          </p>
+                        </div>
+                      </div>
 
-      {/* RIGHT COMMAND PANEL (42% width) */}
-      <div className="relative lg:w-[42%] h-full glass-emerald border-t lg:border-t-0 lg:border-l border-[#D4AF37]/35 flex flex-col justify-center p-6 sm:p-10 xl:p-12 overflow-y-auto luxury-scroll">
-        {isInWaitingRoom && roomState ? (
-          /* WAITING ROOM COMMAND VIEW */
-          <div className="w-full max-w-md mx-auto space-y-5">
-            <div className="flex items-end justify-between border-b border-[#D4AF37]/30 pb-4">
-              <div>
-                <h2 className="font-serif-hk font-black text-2xl text-[#F4EFE6]">
-                  等待入座
-                </h2>
+                      <div className="flex items-start gap-2">
+                        <Banknote className="w-3.5 h-3.5 text-[#34D399] shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-serif-hk font-bold text-[#D1FAE5]">
+                            對手全數破產
+                          </div>
+                          <p className="text-[11px] text-[#F4EFE6]/72 mt-0.5">
+                            令其餘所有玩家破產，成為最後大亨。
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-[#D4AF37]/20 flex items-center gap-1.5 text-[10.5px] text-[#F4EFE6]/55">
+                        <Crosshair className="w-3 h-3 text-[#34D399] shrink-0" />
+                        <span>停在「目標站」另獎現金（$1,200 起，每日 +$300 至 $3,000）。</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="text-right">
                 <div className="text-[10px] uppercase tracking-widest text-[#F4EFE6]/50">房號</div>
-                <div className="font-sans-ui tabular-nums font-black text-3xl tracking-[0.18em] text-gold-metallic">
+                <div className="font-sans-ui tabular-nums font-black text-2xl tracking-[0.18em] text-gold-metallic leading-none mt-0.5">
                   {roomState.roomId}
                 </div>
               </div>
             </div>
 
             {/* Copyable Invite Link */}
-            <div className="flex items-center justify-between gap-2 rounded-lg bg-[#051410]/85 border border-[#D4AF37]/35 px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-[#051410]/85 border border-[#D4AF37]/35 px-3 py-2">
               <div className="flex items-center gap-2 text-xs text-[#F4EFE6]/75 truncate">
-                <Link2 className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                <Link2 className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                 <span className="truncate font-mono text-[11px]">
                   {`${window.location.origin}${window.location.pathname}?room=${roomState.roomId}`}
                 </span>
@@ -315,48 +702,17 @@ export const Lobby: React.FC<LobbyProps> = ({
               <button
                 type="button"
                 onClick={copyInviteLink}
-                className="shrink-0 px-3 py-1.5 rounded bg-gradient-to-r from-[#D4AF37] to-[#B0892B] text-[#14110C] text-xs font-bold flex items-center gap-1.5 hover:brightness-110 transition-all cursor-pointer"
+                className="shrink-0 px-2.5 py-1 rounded bg-gradient-to-r from-[#D4AF37] to-[#B0892B] text-[#14110C] text-[11px] font-bold flex items-center gap-1 hover:brightness-110 transition-all cursor-pointer"
               >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                 <span>{copied ? '已複製' : '複製'}</span>
               </button>
             </div>
 
-            {/* 3D Metallic Token Picker */}
-            <div>
-              <div className="text-xs font-serif-hk font-bold text-[#F4EFE6]/80 mb-2">棋子</div>
-              <div className="grid grid-cols-4 gap-2.5">
-                {PAWN_PRESETS.map((preset) => {
-                  const isMine = myPlayer?.emblem === preset.id;
-                  const isTaken = takenEmblems.has(preset.id);
-                  return (
-                    <motion.button
-                      key={preset.id}
-                      type="button"
-                      disabled={isTaken}
-                      whileHover={isTaken ? undefined : { y: -3, scale: 1.03 }}
-                      whileTap={isTaken ? undefined : { scale: 0.97 }}
-                      onClick={() => onSelectEmblem(preset.id)}
-                      className={`flex flex-col items-center py-2.5 px-2 rounded-xl border transition-all cursor-pointer ${
-                        isMine
-                          ? 'bg-gradient-to-b from-[#D4AF37]/25 to-[#0B221B] text-[#FCEBB6] border-[#D4AF37] shadow-[0_0_20px_rgba(212,175,55,0.28)]'
-                          : isTaken
-                            ? 'bg-white/[0.02] border-white/10 opacity-35 cursor-not-allowed'
-                            : 'bg-[#081C16]/80 border-[#D4AF37]/25 hover:border-[#D4AF37]/70 text-[#F4EFE6]/80'
-                      }`}
-                    >
-                      <ChessPawnSvg emblem={preset.id} color={preset.color} className="w-7 h-7 drop-shadow-md" />
-                      <span className="text-[11px] font-serif-hk font-bold mt-1.5">{preset.label}</span>
-                    </motion.button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Players Roster */}
+            {/* Players Roster with Live Cursor-Tracking Mascots & Inline Selector */}
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-serif-hk font-bold text-[#F4EFE6]/80 flex items-center gap-1.5">
+                <span className="text-xs font-serif-hk font-bold text-[#F4EFE6]/85 flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
                   玩家 ({roomState.players.length}/4)
                 </span>
@@ -372,57 +728,240 @@ export const Lobby: React.FC<LobbyProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {roomState.players.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between bg-[#071A14]/90 border border-[#D4AF37]/30 rounded-lg px-3 py-2.5"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-full bg-[#F4EFE6]/95 flex items-center justify-center border border-[#D4AF37]/70 shrink-0">
-                        <ChessPawnSvg emblem={p.emblem} color={p.color} className="w-5 h-5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-serif-hk font-bold text-sm text-[#F4EFE6] truncate flex items-center gap-1">
-                          <span className="truncate">{p.name}</span>
-                          {!p.connected && !p.isBot && (
-                            <WifiOff className="w-3 h-3 text-[#F87171] shrink-0" />
+              <div className="space-y-2">
+                {roomState.players.map((p) => {
+                  const isMe = p.id === playerId;
+                  const pMascotId = resolvePlayerMascotId(p.mascotId, p.seatIndex);
+                  const canHostEditBot = isHost && p.isBot;
+                  const showSelector = isMe || (canHostEditBot && editingBotId === p.id);
+                  const otherTakenColors = new Set(
+                    roomState.players
+                      .filter((other) => other.id !== p.id)
+                      .map((other) => normalizeAccentColor(other.color))
+                      .filter((c): c is string => Boolean(c))
+                  );
+
+                  return (
+                    <div
+                      key={p.id}
+                      className={`rounded-xl border transition-all px-3 py-2.5 ${
+                        isMe
+                          ? 'bg-gradient-to-br from-[#0E2D23]/95 to-[#061813]/95 border-[#D4AF37]/70 shadow-[0_0_18px_rgba(212,175,55,0.16)]'
+                          : 'bg-[#071A14]/90 border-[#D4AF37]/28'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="rounded-full p-0.5 shrink-0"
+                            style={{
+                              border: `2px solid ${p.color}`,
+                              boxShadow: `0 0 12px ${p.color}44`,
+                            }}
+                          >
+                            <TycoonMascot
+                              playerId={p.id}
+                              mascotId={pMascotId}
+                              accentColor={p.color}
+                              mood="idle"
+                              isSelf={isMe}
+                              isBot={p.isBot}
+                              isActive={isMe}
+                              sizePx={isMe ? 56 : 44}
+                              remoteCursorsRef={remoteCursorsRef}
+                              onEmitCursorLook={isMe ? onEmitCursorLook : undefined}
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="font-serif-hk font-bold text-sm text-[#F4EFE6] truncate flex items-center gap-1.5">
+                              <span className="truncate">{p.name}</span>
+                              {isMe && (
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#D4AF37]/25 text-[#FCEBB6] border border-[#D4AF37]/45 shrink-0">
+                                  你
+                                </span>
+                              )}
+                              {!p.connected && !p.isBot && (
+                                <WifiOff className="w-3 h-3 text-[#F87171] shrink-0" />
+                              )}
+                            </div>
+                            <div className="text-[10px] text-[#F4EFE6]/60 flex items-center gap-1.5 mt-0.5">
+                              <span>
+                                {p.id === roomState.hostId
+                                  ? '房主'
+                                  : p.isBot
+                                    ? '電腦'
+                                    : !p.connected
+                                      ? '已離線'
+                                      : '玩家'}
+                              </span>
+                              <span>·</span>
+                              <span className="text-[#FCEBB6]/85">{getMascotLabel(pMascotId)}</span>
+                              <span>·</span>
+                              <span className="text-[#D4AF37]">
+                                {PAWN_PRESETS.find((x) => x.id === p.emblem)?.label ?? '皇冠'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {canHostEditBot && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingBotId((curr) => (curr === p.id ? null : p.id))}
+                              className={`px-2 py-1 rounded text-[10px] flex items-center gap-1 border transition-colors cursor-pointer ${
+                                editingBotId === p.id
+                                  ? 'bg-[#D4AF37]/25 border-[#D4AF37] text-[#FCEBB6]'
+                                  : 'bg-white/[0.04] border-[#D4AF37]/30 text-[#F4EFE6]/75 hover:border-[#D4AF37]/70'
+                              }`}
+                              title="自訂電腦外觀"
+                            >
+                              <Palette className="w-3 h-3" />
+                              <span>外觀</span>
+                            </button>
+                          )}
+                          {isHost && p.id !== playerId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (editingBotId === p.id) setEditingBotId(null);
+                                onKickPlayer(p.id);
+                              }}
+                              className="text-[#F4EFE6]/50 hover:text-[#FECACA] hover:bg-[#C0392B]/25 rounded px-1.5 py-1 text-[10px] flex items-center gap-0.5 transition-colors cursor-pointer"
+                              title={`移除 ${p.name}`}
+                            >
+                              <UserMinus className="w-3.5 h-3.5" />
+                              <span>移除</span>
+                            </button>
                           )}
                         </div>
-                        <div className="text-[10px] text-[#F4EFE6]/55">
-                          {p.id === roomState.hostId
-                            ? '房主'
-                            : p.isBot
-                              ? '電腦托管'
-                              : !p.connected
-                                ? '已離線（10秒後移出）'
-                                : '玩家'}
-                        </div>
                       </div>
+
+                      {/* Compact Luxury Mascot + Color Selector (for Self or Expanded AI Slot) */}
+                      {showSelector && (
+                        <div className="mt-2.5 pt-2.5 border-t border-[#D4AF37]/20 space-y-2">
+                          {/* 6 Mascot Presets */}
+                          <div className="grid grid-cols-6 gap-1">
+                            {MASCOT_PRESETS.map((preset) => {
+                              const selected = pMascotId === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  title={preset.label}
+                                  onClick={() => {
+                                    if (isMe) {
+                                      setMascotId(preset.id);
+                                      saveMascotPref(preset.id, p.color);
+                                      onSelectMascot({ mascotId: preset.id });
+                                    } else {
+                                      onSelectMascot({ targetPlayerId: p.id, mascotId: preset.id });
+                                    }
+                                  }}
+                                  className={`flex flex-col items-center py-1 px-0.5 rounded-lg border transition-all cursor-pointer ${
+                                    selected
+                                      ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#FCEBB6]'
+                                      : 'bg-[#051410]/70 border-white/10 hover:border-[#D4AF37]/55 text-[#F4EFE6]/65'
+                                  }`}
+                                >
+                                  <TycoonMascot
+                                    playerId={`preset_${preset.id}`}
+                                    mascotId={preset.id}
+                                    accentColor={p.color}
+                                    sizePx={26}
+                                    interactive={false}
+                                  />
+                                  <span className="text-[8.5px] font-serif-hk font-semibold mt-0.5 leading-tight whitespace-nowrap">
+                                    {preset.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* 6 Accent Colors + Compact Token Emblem Picker (Self only) */}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              {MASCOT_COLORS.map((swatch) => {
+                                const isActiveColor = normalizeAccentColor(p.color) === swatch.hex;
+                                const isTakenColor = otherTakenColors.has(swatch.hex);
+                                return (
+                                  <button
+                                    key={swatch.id}
+                                    type="button"
+                                    disabled={isTakenColor}
+                                    title={isTakenColor ? `${swatch.label}（已被選用）` : swatch.label}
+                                    onClick={() => {
+                                      if (isMe) {
+                                        setAccentColor(swatch.hex);
+                                        saveMascotPref(pMascotId, swatch.hex);
+                                        onSelectMascot({ accentColor: swatch.hex });
+                                      } else {
+                                        onSelectMascot({ targetPlayerId: p.id, accentColor: swatch.hex });
+                                      }
+                                    }}
+                                    className={`w-5 h-5 rounded-full flex items-center justify-center transition-transform ${
+                                      isTakenColor
+                                        ? 'opacity-25 cursor-not-allowed'
+                                        : 'cursor-pointer hover:scale-110'
+                                    }`}
+                                    style={{
+                                      backgroundColor: swatch.hex,
+                                      boxShadow: isActiveColor
+                                        ? `0 0 0 2px #061813, 0 0 0 3.5px #FCEBB6`
+                                        : 'inset 0 0 0 1px rgba(255,255,255,0.25)',
+                                    }}
+                                  >
+                                    {isActiveColor && (
+                                      <Check className="w-3 h-3 text-[#061813] stroke-[3]" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {isMe && (
+                              <div className="flex items-center gap-1">
+                                {PAWN_PRESETS.map((preset) => {
+                                  const isMineEmblem = myPlayer?.emblem === preset.id;
+                                  const isTakenEmblem = takenEmblems.has(preset.id);
+                                  return (
+                                    <button
+                                      key={preset.id}
+                                      type="button"
+                                      disabled={isTakenEmblem}
+                                      title={`棋子：${preset.label}`}
+                                      onClick={() => onSelectEmblem(preset.id)}
+                                      className={`w-6 h-6 rounded-md border flex items-center justify-center transition-all ${
+                                        isMineEmblem
+                                          ? 'bg-[#D4AF37]/25 border-[#D4AF37]'
+                                          : isTakenEmblem
+                                            ? 'opacity-25 border-white/10 cursor-not-allowed'
+                                            : 'bg-[#051410]/80 border-[#D4AF37]/25 hover:border-[#D4AF37]/65 cursor-pointer'
+                                      }`}
+                                    >
+                                      <ChessPawnSvg
+                                        emblem={preset.id}
+                                        color={p.color}
+                                        className="w-3.5 h-3.5"
+                                      />
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
+                  );
+                })}
 
-                    {isHost && p.id !== playerId && (
-                      <button
-                        type="button"
-                        onClick={() => onKickPlayer(p.id)}
-                        className="text-[#F4EFE6]/50 hover:text-[#FECACA] hover:bg-[#C0392B]/25 rounded px-1.5 py-1 text-[10px] flex items-center gap-0.5 transition-colors cursor-pointer shrink-0"
-                        title={`移除 ${p.name}`}
-                      >
-                        <UserMinus className="w-3.5 h-3.5" />
-                        <span>移除</span>
-                      </button>
-                    )}
+                {roomState.players.length < 4 && (
+                  <div className="flex items-center justify-center border border-dashed border-[#D4AF37]/25 rounded-lg px-3 py-2 text-xs text-[#F4EFE6]/35">
+                    尚餘 {4 - roomState.players.length} 個空位
                   </div>
-                ))}
-
-                {Array.from({ length: 4 - roomState.players.length }).map((_, idx) => (
-                  <div
-                    key={`empty-${idx}`}
-                    className="flex items-center justify-center border border-dashed border-[#D4AF37]/25 rounded-lg px-3 py-3.5 text-xs text-[#F4EFE6]/35"
-                  >
-                    空位
-                  </div>
-                ))}
+                )}
               </div>
             </div>
 
@@ -457,9 +996,71 @@ export const Lobby: React.FC<LobbyProps> = ({
               )}
             </div>
           </div>
-        ) : (
-          /* ENTRY COMMAND PANEL */
-          <div className="w-full max-w-md mx-auto space-y-5">
+        </div>
+      </div>
+    );
+  }
+
+  // TWO-PAGE FULL-VIEWPORT VERTICAL CURTAIN LANDING SCREEN
+  return (
+    <div
+      key="curtain-landing-view"
+      onWheel={handleWheel}
+      className="relative h-[100dvh] w-screen overflow-hidden salon-velvet-bg select-none"
+    >
+      {/* Persistent Top-Right Connection Status Badge (always visible across Page 1 & Page 2) */}
+      <div className="fixed top-4 right-5 sm:right-9 z-40 pointer-events-none">
+        {statusBadge}
+      </div>
+
+      {/* ==================== PAGE 2 (UNDERNEATH): FULL-SCREEN ENTRY SALON ==================== */}
+      <div
+        ref={page2Ref}
+        aria-hidden={page === 0 && !isDragging}
+        onPointerDown={(e) => handleCurtainPointerDown(e, 1)}
+        onPointerMove={handleCurtainPointerMove}
+        onPointerUp={handleCurtainPointerEnd}
+        onPointerCancel={handleCurtainPointerEnd}
+        className={`absolute inset-0 z-10 flex flex-col select-text ${
+          page === 0 && !isDragging ? 'pointer-events-none' : 'pointer-events-auto'
+        }`}
+        style={{
+          transform: page === 1 ? 'translate3d(0, 0, 0) scale(1)' : 'translate3d(0, 20px, 0) scale(0.96)',
+          opacity: page === 1 ? 1 : 0.58,
+          willChange: 'transform, opacity',
+        }}
+      >
+        {/* Seamless Radial Gold Ambient Glow */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 44%, rgba(212,175,55,0.13) 0%, rgba(14,42,34,0) 64%)',
+          }}
+        />
+
+        {/* Page 2 Top Bar: Return to Cover + Faint Center Drag Handle */}
+        <div className="relative z-20 shrink-0 flex items-center justify-between px-5 sm:px-9 pt-4 pb-1">
+          <button
+            type="button"
+            onClick={() => goToPage(0)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#071B15]/85 hover:bg-[#0E2F25] border border-[#D4AF37]/35 hover:border-[#D4AF37]/70 text-[11px] font-serif-hk font-bold text-[#FCEBB6]/85 hover:text-[#FFF6DC] transition-all cursor-pointer"
+          >
+            <ChevronUp className="w-3.5 h-3.5 text-[#D4AF37]" />
+            <span>返回封面</span>
+          </button>
+
+          {/* Subtle center pull-down handle cue */}
+          <div
+            aria-hidden="true"
+            className="hidden sm:block absolute left-1/2 -translate-x-1/2 top-4 w-10 h-1 rounded-full bg-[#D4AF37]/30"
+          />
+          <div className="w-24" />
+        </div>
+
+        {/* Centered Full-Viewport Entry Card (comfortably fits 1280x720 with zero clipping) */}
+        <div className="relative z-10 flex-1 min-h-0 flex items-center justify-center px-4 pb-4 overflow-y-auto luxury-scroll">
+          <div className="w-full max-w-[492px] glass-emerald rounded-2xl border border-[#D4AF37]/45 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(212,175,55,0.12)] px-5 sm:px-7 py-5 space-y-3.5 my-auto">
             {/* Manual Reconnect Banner when a valid saved session is detected */}
             {pendingReconnect && (
               <div className="rounded-xl bg-gradient-to-br from-[#163D31]/95 to-[#0A221B]/95 border border-[#D4AF37] p-4 shadow-[0_10px_28px_rgba(212,175,55,0.22)]">
@@ -515,34 +1116,116 @@ export const Lobby: React.FC<LobbyProps> = ({
               />
             </div>
 
-            {/* 3D Metallic Token Cards */}
-            <div>
-              <label className="block text-xs font-serif-hk font-bold text-[#FCEBB6]/90 mb-2">
-                棋子
-              </label>
-              <div className="grid grid-cols-4 gap-2.5" style={{ perspective: '600px' }}>
-                {PAWN_PRESETS.map((p) => {
-                  const active = emblem === p.id;
-                  return (
-                    <motion.button
-                      key={p.id}
-                      type="button"
-                      whileHover={{ rotateX: -8, rotateY: 8, y: -4, scale: 1.04 }}
-                      whileTap={{ scale: 0.96 }}
-                      onClick={() => setEmblem(p.id)}
-                      className={`relative flex flex-col items-center py-3 px-2 rounded-xl border transition-all cursor-pointer ${
-                        active
-                          ? 'bg-gradient-to-b from-[#D4AF37]/28 via-[#12362B] to-[#081C16] text-[#FCEBB6] border-[#D4AF37] shadow-[0_10px_24px_rgba(212,175,55,0.25)]'
-                          : 'bg-[#071A14]/85 border-[#D4AF37]/25 hover:border-[#D4AF37]/65 text-[#F4EFE6]/75'
-                      }`}
-                    >
-                      <div className="w-10 h-10 rounded-full bg-[#F4EFE6]/95 border border-[#D4AF37]/70 flex items-center justify-center shadow-inner">
-                        <ChessPawnSvg emblem={p.id} color={p.color} className="w-6 h-6" />
-                      </div>
-                      <span className="text-xs font-serif-hk font-bold mt-2">{p.label}</span>
-                    </motion.button>
-                  );
-                })}
+            {/* Live Cursor-Tracking Mascot Appearance & Color Selector */}
+            <div className="rounded-xl bg-[#061813]/90 border border-[#D4AF37]/35 p-3">
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-xs font-serif-hk font-bold text-[#FCEBB6]/90">
+                  大亨外觀
+                </label>
+                <span className="text-[11px] font-serif-hk text-[#D4AF37]">
+                  {getMascotLabel(mascotId)}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                {/* Live 88px Cursor-Tracking Preview */}
+                <div
+                  className="rounded-full p-1 shrink-0"
+                  style={{
+                    border: `2px solid ${accentColor}`,
+                    boxShadow: `0 0 18px ${accentColor}45`,
+                  }}
+                >
+                  <TycoonMascot
+                    playerId="lobby_preview"
+                    mascotId={mascotId}
+                    accentColor={accentColor}
+                    mood="idle"
+                    isSelf
+                    isActive
+                    sizePx={88}
+                  />
+                </div>
+
+                {/* 6 Presets + 6 Luxury Color Swatches */}
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {MASCOT_PRESETS.map((preset) => {
+                      const active = mascotId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.label}
+                          onClick={() => handleLocalMascotChange(preset.id)}
+                          className={`flex items-center gap-1.5 px-1.5 py-1 rounded-lg border text-left transition-all cursor-pointer ${
+                            active
+                              ? 'bg-[#D4AF37]/22 border-[#D4AF37] text-[#FCEBB6]'
+                              : 'bg-[#081F18]/80 border-white/10 hover:border-[#D4AF37]/55 text-[#F4EFE6]/75'
+                          }`}
+                        >
+                          <TycoonMascot
+                            playerId={`entry_${preset.id}`}
+                            mascotId={preset.id}
+                            accentColor={accentColor}
+                            sizePx={22}
+                            interactive={false}
+                          />
+                          <span className="text-[10px] font-serif-hk font-bold truncate">
+                            {preset.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* 6 Luxury Accent Swatches + Compact Pawn Emblem Pills */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <div className="flex items-center gap-1.5">
+                      {MASCOT_COLORS.map((swatch) => {
+                        const active = accentColor === swatch.hex;
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            title={swatch.label}
+                            onClick={() => handleLocalColorChange(swatch.hex)}
+                            className="w-5 h-5 rounded-full flex items-center justify-center transition-transform hover:scale-110 cursor-pointer"
+                            style={{
+                              backgroundColor: swatch.hex,
+                              boxShadow: active
+                                ? '0 0 0 2px #061813, 0 0 0 3.5px #FCEBB6'
+                                : 'inset 0 0 0 1px rgba(255,255,255,0.25)',
+                            }}
+                          >
+                            {active && <Check className="w-3 h-3 text-[#061813] stroke-[3]" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      {PAWN_PRESETS.map((p) => {
+                        const active = emblem === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            title={`棋子：${p.label}`}
+                            onClick={() => setEmblem(p.id)}
+                            className={`w-6 h-6 rounded-md border flex items-center justify-center transition-all cursor-pointer ${
+                              active
+                                ? 'bg-[#D4AF37]/25 border-[#D4AF37]'
+                                : 'bg-[#051410]/80 border-[#D4AF37]/25 hover:border-[#D4AF37]/65'
+                            }`}
+                          >
+                            <ChessPawnSvg emblem={p.id} color={accentColor} className="w-3.5 h-3.5" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -556,11 +1239,11 @@ export const Lobby: React.FC<LobbyProps> = ({
             <button
               type="button"
               disabled={!connected}
-              onClick={() => onCreateRoom(name || '香港大亨', emblem)}
+              onClick={() => onCreateRoom(name || '香港大亨', emblem, mascotId, accentColor)}
               className="w-full py-3.5 rounded-xl bg-gradient-to-r from-[#E8C663] via-[#D4AF37] to-[#B38928] hover:brightness-110 active:scale-[0.99] disabled:opacity-45 text-[#14100A] font-serif-hk font-black text-base tracking-[0.2em] flex items-center justify-center gap-2 shadow-[0_12px_32px_rgba(212,175,55,0.3)] transition-all cursor-pointer"
             >
               <Plus className="w-5 h-5 stroke-[2.5]" />
-              <span>+ 開房</span>
+              <span>開房</span>
             </button>
 
             <div className="relative flex items-center py-0.5">
@@ -577,19 +1260,90 @@ export const Lobby: React.FC<LobbyProps> = ({
                 value={roomCode}
                 onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
                 placeholder="房號"
-                className="flex-1 px-4 py-3 rounded-xl bg-[#051410]/90 border border-[#D4AF37]/35 text-sm font-sans-ui tabular-nums uppercase tracking-[0.25em] text-center text-[#FCEBB6] placeholder:tracking-normal placeholder:text-[#F4EFE6]/30 focus:outline-none focus:border-[#D4AF37]"
+                className="flex-1 px-4 py-2.5 rounded-xl bg-[#051410]/90 border border-[#D4AF37]/35 text-sm font-sans-ui tabular-nums uppercase tracking-[0.25em] text-center text-[#FCEBB6] placeholder:tracking-normal placeholder:text-[#F4EFE6]/30 focus:outline-none focus:border-[#D4AF37]"
               />
               <button
                 type="button"
                 disabled={!connected || roomCode.trim().length < 4}
-                onClick={() => onJoinRoom(roomCode, name || '香港玩家', emblem)}
-                className="px-6 py-3 rounded-xl bg-[#11352A] hover:bg-[#184839] disabled:opacity-40 text-[#FCEBB6] border border-[#D4AF37]/60 font-serif-hk font-bold text-sm tracking-widest transition-all cursor-pointer"
+                onClick={() => onJoinRoom(roomCode, name || '香港玩家', emblem, mascotId, accentColor)}
+                className="px-6 py-2.5 rounded-xl bg-[#11352A] hover:bg-[#184839] disabled:opacity-40 text-[#FCEBB6] border border-[#D4AF37]/60 font-serif-hk font-bold text-sm tracking-widest transition-all cursor-pointer"
               >
                 加入房間
               </button>
             </div>
           </div>
-        )}
+        </div>
+      </div>
+
+      {/* ==================== PAGE 1 (UPPER CURTAIN): FULL-SCREEN LUXURY COVER ==================== */}
+      <div
+        ref={curtainRef}
+        aria-hidden={page === 1 && !isDragging}
+        onPointerDown={(e) => handleCurtainPointerDown(e, 0)}
+        onPointerMove={handleCurtainPointerMove}
+        onPointerUp={handleCurtainPointerEnd}
+        onPointerCancel={handleCurtainPointerEnd}
+        className={`absolute inset-0 z-30 salon-velvet-bg flex flex-col justify-between px-6 sm:px-12 py-5 sm:py-7 border-b border-[#D4AF37]/55 shadow-[0_26px_70px_rgba(0,0,0,0.88)] ${
+          page === 1 && !isDragging ? 'pointer-events-none' : 'pointer-events-auto'
+        }`}
+        style={{
+          touchAction: 'none',
+          transform: page === 1 ? 'translate3d(0, -100%, 0)' : 'translate3d(0, 0, 0)',
+          willChange: 'transform',
+        }}
+      >
+        {/* Soft Luxury Spotlight */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 44%, rgba(212,175,55,0.14) 0%, rgba(14,42,34,0) 60%)',
+          }}
+        />
+
+        {/* Top-Left Salon Crest */}
+        <div className="relative z-10 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-2 h-2 rounded-full bg-[#D4AF37] shadow-[0_0_10px_#D4AF37]" />
+            <span className="text-[11px] uppercase tracking-[0.34em] text-[#D4AF37]/90 font-semibold">
+              VICTORIA HARBOUR PRIVATE SALON
+            </span>
+          </div>
+          <div className="w-28" />
+        </div>
+
+        {/* Center Editorial Hero + Enlarged 3D Miniature Board & Dice */}
+        <div className="relative z-10 my-auto flex flex-col items-center text-center">
+          <div className="text-[11px] sm:text-xs uppercase tracking-[0.44em] text-[#D4AF37]/85 font-semibold">
+            HONG KONG COLLECTOR&apos;S EDITION
+          </div>
+          <h1 className="font-serif-hk font-black text-5xl sm:text-6xl xl:text-7xl tracking-[0.24em] pl-[0.24em] text-gold-metallic mt-2 drop-shadow-[0_6px_28px_rgba(212,175,55,0.24)]">
+            香港大亨
+          </h1>
+          <div className="w-44 h-[1px] bg-gradient-to-r from-transparent via-[#D4AF37] to-transparent mt-3" />
+
+          <div className="w-full max-w-lg scale-95 sm:scale-100 xl:scale-105">
+            <IsometricShowcase />
+          </div>
+        </div>
+
+        {/* Bottom Pull-Up Cue Pill (clickable + draggable) */}
+        <div className="relative z-10 flex flex-col items-center pb-1">
+          <button
+            type="button"
+            aria-label="進入遊戲"
+            onClick={() => {
+              if (didDragRef.current) return;
+              goToPage(1);
+            }}
+            className="group inline-flex flex-col items-center gap-1 px-6 py-2 rounded-full bg-[#071B15]/75 hover:bg-[#0D2E24]/90 border border-[#D4AF37]/40 hover:border-[#F5D77A]/80 transition-all cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
+          >
+            <ChevronsUp className="w-4 h-4 text-[#F5D77A] animate-bounce" />
+            <span className="text-xs font-serif-hk font-bold tracking-[0.28em] pl-[0.28em] text-[#FCEBB6] group-hover:text-[#FFF6DC]">
+              向上拉進入
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   );

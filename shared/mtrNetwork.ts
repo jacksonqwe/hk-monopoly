@@ -50,16 +50,97 @@ interface RawStation {
   isExpressHub?: boolean;
 }
 
-function makeRents(price: number): [number, number, number, number, number, number] {
-  const base = Math.max(20, Math.round((price * 0.08) / 10) * 10);
-  return [base, base * 4, base * 11, base * 26, base * 38, base * 50];
+export const RESALE_RATIO = 0.5;
+export const FULL_GROUP_RENT_MULTIPLIER = 1.5;
+export const PASSING_TOLL_RATIO = 0.25;
+
+export function getPropertyRent(
+  tile: Pick<BoardTileData, 'rents'> | undefined,
+  houses: number,
+  hasMonopoly: boolean = false
+): number {
+  if (!tile?.rents) return 0;
+  const level = Math.min(Math.max(houses, 0), 5);
+  const base = tile.rents[level];
+  if (!hasMonopoly) return base;
+  return Math.round((base * FULL_GROUP_RENT_MULTIPLIER) / 10) * 10;
 }
 
-function makeHouseCost(price: number): number {
-  if (price >= 3200) return 2000;
-  if (price >= 2200) return 1500;
-  if (price >= 1400) return 1000;
-  return 500;
+export function getFullGroupBaseRent(tile: Pick<BoardTileData, 'rents'> | undefined): number {
+  return getPropertyRent(tile, 0, true);
+}
+
+export function getPassingTollAmount(
+  tile: Pick<BoardTileData, 'rents'> | undefined,
+  houses: number,
+  hasMonopoly: boolean = false
+): number {
+  if (!tile?.rents || houses < 1) return 0;
+  const rent = getPropertyRent(tile, houses, hasMonopoly);
+  return Math.max(10, Math.round((rent * PASSING_TOLL_RATIO) / 10) * 10);
+}
+
+export function getWeeklyPropertyIncome(
+  tile: Pick<BoardTileData, 'price' | 'zone' | 'neighbors' | 'id'> | undefined,
+  houses: number
+): number {
+  if (!tile?.price) return 0;
+  const rate = isRemoteStation(tile) ? 0.12 : 0.08;
+  return Math.round((tile.price * rate) / 10) * 10 + Math.max(0, houses) * 50;
+}
+
+export function getPropertyResaleValue(
+  tile: Pick<BoardTileData, 'price' | 'houseCost' | 'resaleValue'> | undefined,
+  houses: number = 0
+): number {
+  if (!tile) return 0;
+  const landResale =
+    tile.resaleValue ?? Math.round(((tile.price ?? 0) * RESALE_RATIO) / 10) * 10;
+  const housesRefund =
+    Math.max(0, houses) * Math.round(((tile.houseCost ?? 500) * RESALE_RATIO) / 10) * 10;
+  return landResale + housesRefund;
+}
+
+export function isRemoteStation(tile: Pick<BoardTileData, 'zone' | 'neighbors' | 'id'>): boolean {
+  if (tile.zone === 'NTE' || tile.zone === 'NTW' || tile.zone === 'LANTAU') return true;
+  if (tile.neighbors.length <= 1) return true;
+  // Outer HKI far-east & southside stations (杏花邨 16, 柴灣 17, 海怡半島 96, 太平山頂 98, 淺水灣 100)
+  return tile.id === 16 || tile.id === 17 || tile.id === 96 || tile.id === 98 || tile.id === 100;
+}
+
+function rebalancePrice(rawPrice: number, remote: boolean): number {
+  const clampNorm = Math.max(0, Math.min(1, (rawPrice - 1000) / 3000));
+  if (remote) {
+    // Remote / outer branches & termini: $600–$1,000
+    return Math.round((600 + clampNorm * 400) / 50) * 50;
+  }
+  if (rawPrice < 2600) {
+    // Mid-urban: $1,000–$1,500
+    const midNorm = Math.max(0, Math.min(1, (rawPrice - 1200) / 1400));
+    return Math.round((1000 + midNorm * 500) / 50) * 50;
+  }
+  // Core urban: $1,400–$2,200
+  const coreNorm = Math.max(0, Math.min(1, (rawPrice - 2600) / 1400));
+  return Math.round((1400 + coreNorm * 800) / 50) * 50;
+}
+
+function makeRents(price: number, remote: boolean, rawPrice: number): [number, number, number, number, number, number] {
+  // Higher rent-to-price yield in remote zones (26%–30%), mid-urban (21%–24%), core urban (18%–22%)
+  const ratio = remote ? 0.28 : rawPrice < 2600 ? 0.22 : 0.2;
+  const base = Math.max(150, Math.round((price * ratio) / 10) * 10);
+  return [
+    base,
+    Math.round((base * 2.2) / 10) * 10,
+    Math.round((base * 4.0) / 10) * 10,
+    Math.round((base * 6.5) / 10) * 10,
+    Math.round((base * 9.5) / 10) * 10,
+    Math.round((base * 13.0) / 10) * 10,
+  ];
+}
+
+function makeHouseCost(price: number, remote: boolean): number {
+  const ratio = remote ? 0.36 : 0.42;
+  return Math.max(250, Math.round((price * ratio) / 50) * 50);
 }
 
 /**
@@ -71,7 +152,7 @@ const RAW_STATIONS: RawStation[] = [
   // === Core Super-Hubs ===
   { id: 0, name: '金鐘', en: 'Admiralty', zone: 'HKI', x: 1220, y: 1270, labelSide: 'top', type: 'go', isExpressHub: true },
   { id: 1, name: '中環', en: 'Central', zone: 'HKI', x: 1090, y: 1270, labelSide: 'bottom', group: 'central_core', price: 3800 },
-  { id: 2, name: '香港', en: 'Hong Kong', zone: 'HKI', x: 1040, y: 1185, labelSide: 'left', group: 'central_core', price: 3600, isExpressHub: true },
+  { id: 2, name: '香港', en: 'Hong Kong', zone: 'HKI', x: 1040, y: 1185, labelSide: 'left', group: 'central_core', price: 3600 },
 
   // === 港島線 (ISL) ===
   { id: 3, name: '堅尼地城', en: 'Kennedy Town', zone: 'HKI', x: 560, y: 1270, labelSide: 'bottom', group: 'hki_west', price: 1400 },
@@ -103,7 +184,7 @@ const RAW_STATIONS: RawStation[] = [
   { id: 27, name: '荔景', en: 'Lai King', zone: 'NTW', x: 700, y: 690, labelSide: 'right', group: 'kwai_tsing', price: 1600 },
   { id: 28, name: '葵芳', en: 'Kwai Fong', zone: 'NTW', x: 700, y: 585, labelSide: 'left', group: 'kwai_tsing', price: 1400 },
   { id: 29, name: '葵興', en: 'Kwai Hing · 休憩補給站', zone: 'NTW', x: 700, y: 500, labelSide: 'left', type: 'supply_choice' },
-  { id: 30, name: '大窩口', en: 'Tai Wo Hau', zone: 'NTW', x: 630, y: 425, labelSide: 'top', group: 'tsuen_wan', price: 1200 },
+  { id: 30, name: '大窩口', en: 'Tai Wo Hau', zone: 'NTW', x: 630, y: 425, labelSide: 'bottom', group: 'tsuen_wan', price: 1200 },
   { id: 31, name: '荃灣', en: 'Tsuen Wan', zone: 'NTW', x: 525, y: 425, labelSide: 'top', group: 'tsuen_wan', price: 2000 },
 
   // === 觀塘線 (KTL) ===
@@ -124,7 +205,7 @@ const RAW_STATIONS: RawStation[] = [
 
   // === 東鐵線 (EAL — NO 馬場) ===
   { id: 46, name: '會展', en: 'Exhibition Centre · 差餉', zone: 'HKI', x: 1345, y: 1185, labelSide: 'right', type: 'tax', taxAmount: 1000 },
-  { id: 47, name: '紅磡', en: 'Hung Hom', zone: 'KLN', x: 1455, y: 990, labelSide: 'bottom', group: 'tst_hunghom', price: 2400, isExpressHub: true },
+  { id: 47, name: '紅磡', en: 'Hung Hom', zone: 'KLN', x: 1455, y: 990, labelSide: 'top', group: 'tst_hunghom', price: 2400, isExpressHub: true },
   { id: 48, name: '旺角東', en: 'Mong Kok East', zone: 'KLN', x: 1455, y: 725, labelSide: 'right', group: 'klntong_mke', price: 2200 },
   { id: 49, name: '大圍', en: 'Tai Wai', zone: 'NTE', x: 1615, y: 485, labelSide: 'left', group: 'shatin_core', price: 2200 },
   { id: 50, name: '沙田', en: 'Sha Tin', zone: 'NTE', x: 1615, y: 395, labelSide: 'left', group: 'shatin_core', price: 2400 },
@@ -181,12 +262,12 @@ const RAW_STATIONS: RawStation[] = [
   { id: 93, name: '海洋公園', en: 'Ocean Park · Fate', zone: 'HKI', x: 1250, y: 1475, labelSide: 'right', type: 'fate' },
   { id: 94, name: '黃竹坑', en: 'Wong Chuk Hang', zone: 'HKI', x: 1210, y: 1580, labelSide: 'bottom', group: 'south_island', price: 2400 },
   { id: 95, name: '利東', en: 'Lei Tung', zone: 'HKI', x: 1065, y: 1625, labelSide: 'bottom', group: 'south_island', price: 2000 },
-  { id: 96, name: '海怡半島', en: 'South Horizons', zone: 'HKI', x: 920, y: 1625, labelSide: 'left', group: 'south_island', price: 2400 },
+  { id: 96, name: '海怡半島', en: 'South Horizons', zone: 'HKI', x: 920, y: 1625, labelSide: 'bottom', group: 'south_island', price: 2400 },
 
   // === Non-MTR Luxury Landmark Spurs ===
   // 山頂纜車 (PEAK)
-  { id: 97, name: '半山區', en: 'Mid-Levels', zone: 'HKI', x: 955, y: 1395, labelSide: 'left', group: 'peak_south', price: 3600 },
-  { id: 98, name: '太平山頂', en: 'The Peak', zone: 'HKI', x: 830, y: 1495, labelSide: 'left', group: 'peak_south', price: 4200 },
+  { id: 97, name: '半山區', en: 'Mid-Levels', zone: 'HKI', x: 955, y: 1395, labelSide: 'right', group: 'peak_south', price: 3600 },
+  { id: 98, name: '太平山頂', en: 'The Peak', zone: 'HKI', x: 830, y: 1495, labelSide: 'right', group: 'peak_south', price: 4200 },
 
   // 港島南區專線 (SOUTH) — 跑馬地 kept as a normal property tile!
   { id: 99, name: '跑馬地', en: 'Happy Valley', zone: 'HKI', x: 1515, y: 1425, labelSide: 'right', group: 'wanchai_cwb', price: 3200 },
@@ -229,18 +310,24 @@ export const LINE_SEQUENCES: LineSegmentDef[] = [
   // Non-MTR Luxury Landmark Spurs
   { line: 'PEAK', stations: [1, 97, 98] },
   { line: 'SOUTH', stations: [8, 99, 100, 101] },
-  { line: 'SAIKUNG', stations: [39, 103, 102, 90] },
-  // Pedestrian Interchange Connectors (中環↔香港, 尖沙咀↔尖東, 旺角↔旺角東, 荃灣↔荃灣西)
+  { line: 'SAIKUNG', stations: [39, 103, 102] },
+  // Pedestrian Interchange Connectors (中環↔香港, 尖沙咀↔尖東)
   { line: 'WALK', stations: [1, 2] },
   { line: 'WALK', stations: [18, 68] },
-  { line: 'WALK', stations: [21, 48] },
-  { line: 'WALK', stations: [31, 65] },
-  // Realistic Outer Loop Connectors (跨區接駁 / 隧道 / 渡輪)
+  // Realistic Outer Loop Connectors (跨區接駁 / 隧道 / 渡輪) — ensures 0 dead ends (minDegree >= 2 across all 104 stations)
   { line: 'LINK', stations: [59, 87] }, // 屯赤隧道: 屯門 ↔ 博覽館
   { line: 'LINK', stations: [58, 63] }, // 北環線: 落馬洲 ↔ 元朗
   { line: 'LINK', stations: [80, 103] }, // 郊遊專線: 烏溪沙 ↔ 西貢
-  { line: 'LINK', stations: [3, 96] }, // 港島南渡輪: 堅尼地城 ↔ 海怡半島
+  { line: 'LINK', stations: [3, 98] }, // 山頂西線: 堅尼地城 ↔ 太平山頂
+  { line: 'LINK', stations: [98, 96] }, // 山頂南線: 太平山頂 ↔ 海怡半島
   { line: 'LINK', stations: [101, 17] }, // 南區巴士接駁: 赤柱監獄 ↔ 柴灣
+  { line: 'LINK', stations: [32, 11] }, // 維港渡輪: 黃埔 ↔ 北角
+  { line: 'LINK', stations: [57, 58] }, // 口岸接駁: 羅湖 ↔ 落馬洲
+  { line: 'LINK', stations: [85, 86] }, // S1 穿梭巴士: 東涌 ↔ 機場
+  { line: 'LINK', stations: [88, 85] }, // 大嶼山接駁: 迪士尼 ↔ 東涌
+  { line: 'LINK', stations: [91, 102] }, // 將軍澳專線: 寶琳 ↔ 清水灣
+  { line: 'LINK', stations: [92, 16] }, // 東區渡輪: 康城 ↔ 杏花邨
+  { line: 'LINK', stations: [31, 59] }, // 屯門公路專線: 荃灣 ↔ 屯門
 ];
 
 export interface NetworkEdge {
@@ -292,13 +379,28 @@ function buildNetwork(): {
     }
   }
 
+  // Stations explicitly treated as non-interchange single-circle stations (2: 香港, 21: 旺角, 45: 調景嶺)
+  const NON_INTERCHANGE_STATION_IDS = new Set<number>([2, 21, 45]);
+  // Explicit primary display line overrides (does NOT alter rail edge colors in NETWORK_EDGES)
+  const PRIMARY_LINE_OVERRIDES: Partial<Record<number, MTRLineCode>> = {
+    21: 'KTL', // 旺角 -> 觀塘線 (#00AB4E)
+  };
+
   const tiles: BoardTileData[] = RAW_STATIONS.map((s) => {
     const neighbors = Array.from(neighborSets.get(s.id) ?? []);
-    const lines = Array.from(lineSets.get(s.id) ?? []);
-    const primaryLine = lines[0] ?? 'ISL';
+    const rawLines = Array.from(lineSets.get(s.id) ?? []);
+    const primaryLine = PRIMARY_LINE_OVERRIDES[s.id] ?? rawLines[0] ?? 'ISL';
+    const isNonInterchangeOverride = NON_INTERCHANGE_STATION_IDS.has(s.id);
+    const lines = isNonInterchangeOverride ? [primaryLine] : rawLines;
     const type: TileType = s.type ?? 'property';
-    const price = s.price;
-    const isProperty = type === 'property' && price !== undefined;
+    const remote = isRemoteStation({ id: s.id, zone: s.zone, neighbors });
+    const rawPrice = s.price;
+    const isProperty = type === 'property' && rawPrice !== undefined;
+    const price = isProperty
+      ? rebalancePrice(rawPrice, remote)
+      : rawPrice !== undefined
+        ? Math.round((rawPrice * 0.65) / 50) * 50
+        : undefined;
 
     return {
       id: s.id,
@@ -312,14 +414,14 @@ function buildNetwork(): {
       x: s.x,
       y: s.y,
       labelSide: s.labelSide ?? 'top',
-      isInterchange: neighbors.length >= 3 || lines.length >= 2,
+      isInterchange: !isNonInterchangeOverride && (neighbors.length >= 3 || rawLines.length >= 2),
       isExpressHub: Boolean(s.isExpressHub),
       colorGroup: s.group,
       price,
       taxAmount: s.taxAmount,
-      rents: isProperty ? makeRents(price) : undefined,
-      houseCost: isProperty ? makeHouseCost(price) : undefined,
-      mortgageValue: price ? Math.round(price / 2) : undefined,
+      rents: isProperty && price !== undefined ? makeRents(price, remote, rawPrice) : undefined,
+      houseCost: isProperty && price !== undefined ? makeHouseCost(price, remote) : undefined,
+      resaleValue: price ? Math.round((price * RESALE_RATIO) / 10) * 10 : undefined,
     };
   });
 

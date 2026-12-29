@@ -1,7 +1,11 @@
 import { SpecialItemType, StockCandle, StockDefinition, StockState } from './types';
 
-export const AUCTION_DURATION_MS = 10000;
-export const MARKET_SESSION_DURATION_MS = 45000;
+export const AUCTION_DURATION_MS = 15000;
+export const MARKET_SESSION_DURATION_MS = 75000;
+export const DEBT_DURATION_MS = 90000;
+export const DAY_TRANSITION_PAUSE_MS = 1800;
+export const CASH_BANNER_DURATION_MS = 1800;
+export const MONDAY_PAYOUT_DISPLAY_MS = 7000;
 export const WEEKLY_DIVIDEND_RATE = 0.03;
 export const STOCK_DIVIDEND_RATE = WEEKLY_DIVIDEND_RATE;
 export const STOCK_COLOR_SCHEME: 'US' | 'HK' = 'US'; // 'US': green up / red down; 'HK': red up / green down
@@ -142,6 +146,16 @@ export const HK_STOCKS: StockDefinition[] = [
     volatility: 0.14,
   },
   {
+    code: '1810',
+    name: '小米集團',
+    sector: 'tech',
+    sectorLabel: '智能科技',
+    initialPrice: 42,
+    minPrice: 16,
+    maxPrice: 110,
+    volatility: 0.16,
+  },
+  {
     code: '8888',
     name: '旺角細價股',
     sector: 'penny',
@@ -164,7 +178,7 @@ export const MARKET_NEWS_POOL: {
     bias: 0.12,
   },
   {
-    headline: '科技板塊獲利回吐，0700 受壓',
+    headline: '科技股獲利回吐，0700 / 1810 受壓',
     affectedSector: 'tech',
     bias: -0.14,
   },

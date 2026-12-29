@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { AdminActionType, PawnEmblem, RoomState } from '@shared/types';
+import { AdminActionType, MascotId, PawnEmblem, RoomState } from '@shared/types';
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || window.location.origin;
 const STORAGE_KEY = 'hk_monopoly_session_v1';
@@ -61,6 +61,7 @@ export function useSocket() {
   const [playerId, setPlayerId] = useState<string | null>(null);
   const [pendingReconnect, setPendingReconnect] = useState<PendingReconnectSession | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const remoteCursorsRef = useRef<Map<string, { nx: number; ny: number; ts: number }>>(new Map());
 
   useEffect(() => {
     const socket = io(SERVER_URL, {
@@ -106,6 +107,15 @@ export function useSocket() {
       setRoomState(state);
     });
 
+    socket.on('cursor_look', (payload: { playerId: string; nx: number; ny: number }) => {
+      if (!payload?.playerId) return;
+      remoteCursorsRef.current.set(payload.playerId, {
+        nx: payload.nx,
+        ny: payload.ny,
+        ts: Date.now(),
+      });
+    });
+
     socket.on('kicked_from_room', (payload: { reason?: string }) => {
       intentionalLeaveRef.current = true;
       activeRoomIdRef.current = null;
@@ -122,45 +132,51 @@ export function useSocket() {
     };
   }, []);
 
-  const createRoom = useCallback((name: string, emblem: PawnEmblem) => {
-    setError(null);
-    intentionalLeaveRef.current = false;
-    socketRef.current?.emit(
-      'create_room',
-      { name, emblem },
-      (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
-        if (res.ok && res.roomId && res.playerId && res.state) {
-          activeRoomIdRef.current = res.roomId;
-          saveSession({ roomId: res.roomId, playerId: res.playerId });
-          setPendingReconnect(null);
-          setPlayerId(res.playerId);
-          setRoomState(res.state);
-        } else {
-          setError(res.error || '建立房間失敗');
+  const createRoom = useCallback(
+    (name: string, emblem: PawnEmblem, mascotId?: MascotId, accentColor?: string) => {
+      setError(null);
+      intentionalLeaveRef.current = false;
+      socketRef.current?.emit(
+        'create_room',
+        { name, emblem, mascotId, accentColor },
+        (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
+          if (res.ok && res.roomId && res.playerId && res.state) {
+            activeRoomIdRef.current = res.roomId;
+            saveSession({ roomId: res.roomId, playerId: res.playerId });
+            setPendingReconnect(null);
+            setPlayerId(res.playerId);
+            setRoomState(res.state);
+          } else {
+            setError(res.error || '建立房間失敗');
+          }
         }
-      }
-    );
-  }, []);
+      );
+    },
+    []
+  );
 
-  const joinRoom = useCallback((roomId: string, name: string, emblem?: PawnEmblem) => {
-    setError(null);
-    intentionalLeaveRef.current = false;
-    socketRef.current?.emit(
-      'join_room',
-      { roomId: roomId.trim().toUpperCase(), name, emblem },
-      (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
-        if (res.ok && res.roomId && res.playerId && res.state) {
-          activeRoomIdRef.current = res.roomId;
-          saveSession({ roomId: res.roomId, playerId: res.playerId });
-          setPendingReconnect(null);
-          setPlayerId(res.playerId);
-          setRoomState(res.state);
-        } else {
-          setError(res.error || '加入房間失敗');
+  const joinRoom = useCallback(
+    (roomId: string, name: string, emblem?: PawnEmblem, mascotId?: MascotId, accentColor?: string) => {
+      setError(null);
+      intentionalLeaveRef.current = false;
+      socketRef.current?.emit(
+        'join_room',
+        { roomId: roomId.trim().toUpperCase(), name, emblem, mascotId, accentColor },
+        (res: { ok: boolean; roomId?: string; playerId?: string; state?: RoomState; error?: string }) => {
+          if (res.ok && res.roomId && res.playerId && res.state) {
+            activeRoomIdRef.current = res.roomId;
+            saveSession({ roomId: res.roomId, playerId: res.playerId });
+            setPendingReconnect(null);
+            setPlayerId(res.playerId);
+            setRoomState(res.state);
+          } else {
+            setError(res.error || '加入房間失敗');
+          }
         }
-      }
-    );
-  }, []);
+      );
+    },
+    []
+  );
 
   const rejoinSession = useCallback(() => {
     if (!pendingReconnect || !socketRef.current) return;
@@ -253,6 +269,8 @@ export function useSocket() {
     dismissReconnect,
     leaveSession,
     selectEmblem: (emblem: PawnEmblem) => emitAction('select_emblem', { emblem }),
+    selectMascot: (opts: { targetPlayerId?: string; mascotId?: MascotId; accentColor?: string }) =>
+      emitAction('select_mascot', opts),
     addBot: () => emitAction('add_bot'),
     removeBot: (botId: string) => emitAction('remove_bot', { botId }),
     kickPlayer: (targetId: string) => emitAction('kick_player', { targetId }),
@@ -273,9 +291,35 @@ export function useSocket() {
     foldAuction: () => emitAction('fold_auction'),
     buyStock: (code: string, shares: number) => emitAction('buy_stock', { code, shares }),
     sellStock: (code: string, shares: number) => emitAction('sell_stock', { code, shares }),
+    shortStock: (code: string, shares: number) => emitAction('short_stock', { code, shares }),
+    coverShort: (code: string, shares: number) => emitAction('cover_short', { code, shares }),
+    debtSellStock: (stockId: string, qty: number) => emitAction('debt_sell_stock', { stockId, qty }),
+    debtCloseShort: (stockId: string, qty: number) => emitAction('debt_close_short', { stockId, qty }),
+    debtSellHouse: (tileId: number) => emitAction('debt_sell_house', { tileId }),
+    debtSellProperty: (tileId: number) => emitAction('debt_sell_property', { tileId }),
+    sellProperty: (tileId: number) => emitAction('sell_property', { tileId }),
+    debtSettle: () => emitAction('debt_settle'),
+    debtDeclareBankrupt: () => emitAction('debt_declare_bankrupt'),
     marketReady: () => emitAction('market_ready'),
     useItem: (itemId: string, tileId?: number) => emitAction('use_item', { itemId, tileId }),
+    duelOfferAction: (opts: {
+      action: 'CHALLENGE' | 'SKIP';
+      opponentId?: string;
+      stake?: number;
+    }) => emitAction('duel_offer_action', opts),
+    duelRespond: (accept: boolean) => emitAction('duel_respond', { accept }),
+    duelPracticeReady: (ready: boolean) => emitAction('duel_practice_ready', { ready }),
+    duelSubmitAction: (data: Record<string, unknown>) => emitAction('duel_action', { data }),
     adminCommand: (action: AdminActionType, payload?: Record<string, unknown>) =>
       emitAction('admin_command', { action, payload }),
+    remoteCursorsRef,
+    emitCursorLook: (nx: number, ny: number) => {
+      if (!socketRef.current || !activeRoomIdRef.current) return;
+      socketRef.current.emit('cursor_look', {
+        roomId: activeRoomIdRef.current,
+        nx,
+        ny,
+      });
+    },
   };
 }

@@ -1,11 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { motion } from 'framer-motion';
+import { motion, useReducedMotion } from 'framer-motion';
 import {
   ArrowRight,
   Coffee,
   Compass,
-  Crown,
+  Crosshair,
   Dices,
   Droplets,
   Focus,
@@ -13,14 +13,13 @@ import {
   HelpCircle,
   KeyRound,
   Landmark,
-  Layers,
   Lock,
-  Map as MapIcon,
   Maximize2,
   Minus,
   Percent,
   Plus,
   Sparkles,
+  Star,
   Tag,
   Trees,
   X,
@@ -33,9 +32,13 @@ import {
   JAIL_BAIL,
   MTR_LINE_META,
   START_TILE_ID,
+  STAR_FIRST_SPAWN_DAY,
+  TARGET_MAX_REWARD,
   formatHKD,
   getBuildEligibility,
+  getPassingTollAmount,
   getTileById,
+  getWeeklyPropertyIncome,
 } from '@shared/boardData';
 import { BoardTileData, PlayerState, PropertyColorGroup, PropertyState, RoomState } from '@shared/types';
 import {
@@ -47,13 +50,12 @@ import {
 import { ActionModal } from './ActionModal';
 import { Dice3D } from './Dice3D';
 import { IsometricBuilding } from './IsometricBuilding';
-import { PawnToken } from './PawnToken';
+import { BoardToken } from './BoardToken';
 import { MtrEmblem } from './SvgIcons';
 
 interface BoardProps {
   roomState: RoomState;
   playerId: string | null;
-  is3DView: boolean;
   highlightedPlayerId?: string | null;
   onClearPlayerHighlight?: () => void;
   selectedTileGroup?: PropertyColorGroup | null;
@@ -91,7 +93,6 @@ const MtrStationNode: React.FC<{
   propertyState?: PropertyState;
   owner?: PlayerState;
   groupDots: GroupDotStatus[];
-  viewMode: 'lines' | 'groups';
   isHighlighted: boolean;
   isPathOption: boolean;
   isGroupMatch: boolean;
@@ -112,7 +113,6 @@ const MtrStationNode: React.FC<{
   propertyState,
   owner,
   groupDots,
-  viewMode,
   isHighlighted,
   isPathOption,
   isGroupMatch,
@@ -130,12 +130,7 @@ const MtrStationNode: React.FC<{
   const isInterchange = Boolean(tile.isInterchange);
   const lineColor = MTR_LINE_META[tile.line]?.color ?? '#D4AF37';
   const groupColor = tile.colorGroup ? COLOR_GROUP_HEX[tile.colorGroup] : null;
-  const ringColor =
-    viewMode === 'groups'
-      ? groupColor ?? '#475569'
-      : isGroupMatch && groupColor
-        ? groupColor
-        : lineColor;
+  const ringColor = isGroupMatch && groupColor ? groupColor : lineColor;
   const secondLineColor =
     tile.lines.length >= 2 ? MTR_LINE_META[tile.lines[1]]?.color ?? '#FCEBB6' : ringColor;
   const labelSide = tile.labelSide ?? 'top';
@@ -231,10 +226,8 @@ const MtrStationNode: React.FC<{
           <span
             className="pointer-events-none absolute -inset-[3.5px] rounded-full"
             style={{
-              border: `2.2px solid ${propertyState?.mortgaged ? '#94A3B8' : owner.color}`,
-              boxShadow: propertyState?.mortgaged
-                ? 'none'
-                : `0 0 11px ${owner.color}, inset 0 0 4px ${owner.color}`,
+              border: `2.2px solid ${owner.color}`,
+              boxShadow: `0 0 11px ${owner.color}, inset 0 0 4px ${owner.color}`,
             }}
           />
         </>
@@ -261,7 +254,6 @@ const MtrStationNode: React.FC<{
             houses={propertyState.houses}
             ownerColor={owner.color}
             ownerInitial={ownerInitial}
-            mortgaged={propertyState.mortgaged}
             compact={isOverviewLOD}
           />
         </div>
@@ -275,11 +267,9 @@ const MtrStationNode: React.FC<{
             border: `2px solid ${
               isPathOption
                 ? '#34D399'
-                : viewMode === 'groups' && groupColor
+                : isGroupMatch && groupColor
                   ? groupColor
-                  : isGroupMatch && groupColor
-                    ? groupColor
-                    : '#FCEBB6'
+                  : '#FCEBB6'
             }`,
             boxShadow:
               isGroupMatch && groupColor
@@ -291,11 +281,11 @@ const MtrStationNode: React.FC<{
         >
           <span
             className="w-2.5 h-2.5 rounded-full border-[2px] bg-[#FAF7F0]"
-            style={{ borderColor: viewMode === 'groups' && groupColor ? groupColor : lineColor }}
+            style={{ borderColor: lineColor }}
           />
           <span
             className="w-2.5 h-2.5 rounded-full border-[2px] bg-[#FAF7F0]"
-            style={{ borderColor: viewMode === 'groups' && groupColor ? groupColor : secondLineColor }}
+            style={{ borderColor: secondLineColor }}
           />
         </div>
       ) : (
@@ -310,9 +300,7 @@ const MtrStationNode: React.FC<{
                 ? `0 0 13px ${groupColor}`
                 : isHighlighted || isPathOption
                   ? `0 0 12px ${isPathOption ? 'rgba(52,211,153,0.95)' : 'rgba(212,175,55,0.9)'}`
-                  : viewMode === 'groups' && groupColor
-                    ? `0 0 8px ${groupColor}AA`
-                    : '0 1.5px 0 rgba(0,0,0,0.65)',
+                  : '0 1.5px 0 rgba(0,0,0,0.65)',
           }}
         >
           {!isOverviewLOD && (
@@ -351,12 +339,10 @@ const MtrStationNode: React.FC<{
             border:
               isGroupMatch && groupColor
                 ? `1px solid ${groupColor}`
-                : viewMode === 'groups' && groupColor
-                  ? `1px solid ${groupColor}AA`
-                  : '1px solid rgba(212,175,55,0.26)',
+                : '1px solid rgba(212,175,55,0.26)',
             borderLeft: groupColor ? `4px solid ${groupColor}` : undefined,
             boxShadow:
-              (isGroupMatch || viewMode === 'groups') && groupColor
+              isGroupMatch && groupColor
                 ? `0 0 8px ${groupColor}55, 0 1.5px 4px rgba(0,0,0,0.9)`
                 : undefined,
           }}
@@ -414,16 +400,15 @@ const MtrStationNode: React.FC<{
 };
 
 const PAWN_OFFSETS: [number, number][] = [
-  [-9, -8],
-  [9, -8],
-  [-9, 7],
-  [9, 7],
+  [-11, -12],
+  [11, -12],
+  [-10, 4],
+  [10, 4],
 ];
 
 export const Board: React.FC<BoardProps> = ({
   roomState,
   playerId,
-  is3DView,
   highlightedPlayerId = null,
   onClearPlayerHighlight,
   selectedTileGroup = null,
@@ -441,6 +426,7 @@ export const Board: React.FC<BoardProps> = ({
   onPawnTap,
   onDiceRattle,
 }) => {
+  const prefersReducedMotion = useReducedMotion();
   const [visualPositions, setVisualPositions] = useState<Record<string, number>>(() =>
     Object.fromEntries(roomState.players.map((p) => [p.id, p.position]))
   );
@@ -449,8 +435,7 @@ export const Board: React.FC<BoardProps> = ({
   const [landedRippleTileId, setLandedRippleTileId] = useState<number | null>(null);
   const [submittingPath, setSubmittingPath] = useState(false);
 
-  // Map Visual Modes & Group/Territory Highlighting
-  const [viewMode, setViewMode] = useState<'lines' | 'groups'>('lines');
+  // Map Label Mode & Hover/Territory Highlighting
   const [labelMode, setLabelMode] = useState<'hover' | 'all'>('hover');
   const [hoveredGroup, setHoveredGroup] = useState<PropertyColorGroup | null>(null);
   const [hoveredStation, setHoveredStation] = useState<{
@@ -460,8 +445,6 @@ export const Board: React.FC<BoardProps> = ({
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
   const [hoverCardSize, setHoverCardSize] = useState<{ w: number; h: number }>({ w: 248, h: 215 });
   const [isDraggingMap, setIsDraggingMap] = useState(false);
-  const [selectedGroup, setSelectedGroup] = useState<PropertyColorGroup | null>(null);
-  const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
 
   // Camera System: Smooth Follow Mode (default) + Free Zoom/Pan + Quick Region Jumps
   const [followMode, setFollowMode] = useState(true);
@@ -662,8 +645,6 @@ export const Board: React.FC<BoardProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setSelectedGroup(null);
-        setGroupDrawerOpen(false);
         setHoveredStation(null);
         onClearPlayerHighlight?.();
       }
@@ -735,23 +716,8 @@ export const Board: React.FC<BoardProps> = ({
     return rec;
   }, [groupSummaries]);
 
-  const activeGroupHighlight = hoveredGroup ?? selectedGroup ?? selectedTileGroup;
+  const activeGroupHighlight = hoveredGroup ?? selectedTileGroup;
   const highlightedPlayer = highlightedPlayerId ? playersById[highlightedPlayerId] : null;
-
-  const jumpToGroup = (group: PropertyColorGroup) => {
-    const info = groupSummaries.find((g) => g.group === group);
-    if (!info) return;
-    if (selectedGroup === group) {
-      setSelectedGroup(null);
-      return;
-    }
-    onClearPlayerHighlight?.();
-    setSelectedGroup(group);
-    setFollowMode(false);
-    setActiveRegion('custom');
-    setZoom(1.9);
-    setCameraCenter(clampCenter(info.cx, info.cy));
-  };
 
   const tileOccupants = useMemo(() => {
     const map = new Map<number, string[]>();
@@ -782,12 +748,10 @@ export const Board: React.FC<BoardProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerLeave={handlePointerUp}
-      className="board-3d-stage relative w-full h-full flex items-center justify-center p-1 pb-14 sm:pb-16 overflow-hidden cursor-grab active:cursor-grabbing"
+      className="relative w-full h-full flex items-center justify-center p-1 pb-12 sm:pb-14 overflow-hidden cursor-grab active:cursor-grabbing"
     >
       <div
-        className={`board-3d-shell relative rounded-2xl p-[5px] bg-gradient-to-br from-[#E8C663] via-[#A98233] to-[#5C4312] ${
-          is3DView ? 'board-3d-tilted' : 'board-2d-flat'
-        }`}
+        className="board-2d-flat relative rounded-2xl p-[5px] bg-gradient-to-br from-[#E8C663] via-[#A98233] to-[#5C4312]"
         style={{
           width: 'min(98.5%, 1260px, calc((100vh - 96px) * 1.555))',
           aspectRatio: `${HK_MAP_VIEWBOX.width} / ${HK_MAP_VIEWBOX.height}`,
@@ -889,17 +853,15 @@ export const Board: React.FC<BoardProps> = ({
                       ((pathChoice.fromTileId === edge.fromId && pathChoice.options.includes(edge.toId)) ||
                         (pathChoice.fromTileId === edge.toId && pathChoice.options.includes(edge.fromId)))
                   );
-                  const mutedTrack = viewMode === 'groups' && !isChoiceEdge;
-
                   if (edge.lineCode === 'LINK') {
                     return (
                       <path
                         key={edge.id}
                         d={edge.d}
-                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#475569' : '#38BDF8'}
+                        stroke={isChoiceEdge ? '#34D399' : '#38BDF8'}
                         strokeWidth={isChoiceEdge ? 10 : 6}
                         strokeDasharray="16 12"
-                        strokeOpacity={mutedTrack ? 0.38 : 0.82}
+                        strokeOpacity={0.82}
                       />
                     );
                   }
@@ -908,20 +870,20 @@ export const Board: React.FC<BoardProps> = ({
                       <path
                         key={edge.id}
                         d={edge.d}
-                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#64748B' : '#FCEBB6'}
+                        stroke={isChoiceEdge ? '#34D399' : '#FCEBB6'}
                         strokeWidth={isChoiceEdge ? 10 : 6}
                         strokeDasharray="10 10"
-                        strokeOpacity={mutedTrack ? 0.38 : 0.85}
+                        strokeOpacity={0.85}
                       />
                     );
                   }
                   if (meta.style === 'double') {
                     return (
-                      <g key={edge.id} opacity={mutedTrack ? 0.38 : 1}>
-                        <path d={edge.d} stroke={mutedTrack ? '#475569' : meta.color} strokeWidth={isChoiceEdge ? 16 : 12} />
+                      <g key={edge.id}>
+                        <path d={edge.d} stroke={meta.color} strokeWidth={isChoiceEdge ? 16 : 12} />
                         <path
                           d={edge.d}
-                          stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#64748B' : meta.secondaryColor ?? '#FCEBB6'}
+                          stroke={isChoiceEdge ? '#34D399' : meta.secondaryColor ?? '#FCEBB6'}
                           strokeWidth="4"
                         />
                       </g>
@@ -932,10 +894,10 @@ export const Board: React.FC<BoardProps> = ({
                       <path
                         key={edge.id}
                         d={edge.d}
-                        stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#475569' : meta.color}
+                        stroke={isChoiceEdge ? '#34D399' : meta.color}
                         strokeWidth={isChoiceEdge ? 11 : 7.5}
                         strokeDasharray="16 12"
-                        strokeOpacity={mutedTrack ? 0.38 : 0.9}
+                        strokeOpacity={0.9}
                       />
                     );
                   }
@@ -943,9 +905,9 @@ export const Board: React.FC<BoardProps> = ({
                     <path
                       key={edge.id}
                       d={edge.d}
-                      stroke={isChoiceEdge ? '#34D399' : mutedTrack ? '#334155' : meta.color}
-                      strokeWidth={isChoiceEdge ? 14 : mutedTrack ? 7.5 : 9.5}
-                      strokeOpacity={mutedTrack ? 0.45 : 0.92}
+                      stroke={isChoiceEdge ? '#34D399' : meta.color}
+                      strokeWidth={isChoiceEdge ? 14 : 9.5}
+                      strokeOpacity={0.92}
                     />
                   );
                 })}
@@ -982,7 +944,6 @@ export const Board: React.FC<BoardProps> = ({
                   propertyState={propState}
                   owner={owner}
                   groupDots={groupDots}
-                  viewMode={viewMode}
                   isHighlighted={Boolean(isHighlighted)}
                   isPathOption={isPathOption}
                   isGroupMatch={isGroupMatch}
@@ -1049,50 +1010,231 @@ export const Board: React.FC<BoardProps> = ({
                 );
               })}
 
-            {/* Standing 3D Hopping Pawn Tokens */}
-            {roomState.players.map((player) => {
-              if (player.isBankrupt) return null;
-              const pos = visualPositions[player.id] ?? player.position;
-              const coord = getTileCoords(pos);
-              const xPercent = (coord.x / HK_MAP_VIEWBOX.width) * 100;
-              const yPercent = (coord.y / HK_MAP_VIEWBOX.height) * 100;
+            {/* Sculpted 3D-Style Luxury Board Tokens (depth-sorted so front pieces overlap back pieces) */}
+            {roomState.players
+              .filter((p) => !p.isBankrupt)
+              .map((player) => {
+                const pos = visualPositions[player.id] ?? player.position;
+                const coord = getTileCoords(pos);
+                const xPercent = (coord.x / HK_MAP_VIEWBOX.width) * 100;
+                const yPercent = (coord.y / HK_MAP_VIEWBOX.height) * 100;
 
-              const occupants = tileOccupants.get(pos) ?? [player.id];
-              const idxInTile = occupants.indexOf(player.id);
-              const tileProp = roomState.properties[pos];
-              const hasTallBuilding = Boolean(tileProp && tileProp.houses > 0);
-              const [offsetX, offsetY] =
-                occupants.length === 1
-                  ? hasTallBuilding
-                    ? [11, -11]
-                    : [0, -8]
-                  : PAWN_OFFSETS[idxInTile % PAWN_OFFSETS.length];
+                const occupants = tileOccupants.get(pos) ?? [player.id];
+                const idxInTile = occupants.indexOf(player.id);
+                const tileProp = roomState.properties[pos];
+                const hasTallBuilding = Boolean(tileProp && tileProp.houses > 0);
+                const [offsetX, offsetY] =
+                  occupants.length === 1
+                    ? hasTallBuilding
+                      ? [13, -12]
+                      : [0, -10]
+                    : PAWN_OFFSETS[idxInTile % PAWN_OFFSETS.length];
+                const isActive = activePlayer?.id === player.id;
+                const sortY = coord.y + offsetY * 3;
+                const tokenZIndex = 30 + Math.round((sortY / HK_MAP_VIEWBOX.height) * 15) + (isActive ? 5 : 0);
 
-              return (
-                <PawnToken
+                return {
+                  player,
+                  xPercent,
+                  yPercent,
+                  offsetX,
+                  offsetY,
+                  isActive,
+                  tokenZIndex,
+                };
+              })
+              .sort((a, b) => a.tokenZIndex - b.tokenZIndex)
+              .map(({ player, xPercent, yPercent, offsetX, offsetY, isActive, tokenZIndex }) => (
+                <BoardToken
                   key={player.id}
                   player={player}
                   xPercent={xPercent}
                   yPercent={yPercent}
                   hopTick={hoppingPlayerId === player.id ? hopTick : 0}
                   isHopping={hoppingPlayerId === player.id}
-                  isActive={activePlayer?.id === player.id}
-                  is3DView={is3DView}
+                  isActive={isActive}
                   offsetX={offsetX}
                   offsetY={offsetY}
+                  zIndex={tokenZIndex}
                 />
+              ))}
+            {/* Pulsing Gold Target Station Bounty Beacon (Visible even in hover label mode) */}
+            {roomState.phase === 'CHOOSING_PATH' && pathChoice && activePlayer && (
+              <div className="px-2.5 py-1 rounded-lg text-[11px] font-serif-hk font-black bg-[#10B981]/25 border border-[#34D399]/80 text-[#A7F3D0] tabular-nums flex items-center gap-1.5 shadow-sm">
+                <span className="w-2 h-2 rounded-full bg-[#34D399] animate-pulse" />
+                <span>
+                  {isMyTurn ? '揀路線' : `${activePlayer.name} 揀路線`} · 剩餘 {pathChoice.remainingSteps} 步
+                </span>
+              </div>
+            )}
+            {/* 1. Star Station Marker (Warm-Gold Pulsing 5-Point Star) */}
+            {roomState.starStation && (() => {
+              const sCoord = getTileCoords(roomState.starStation.tileId);
+              const sx = (sCoord.x / HK_MAP_VIEWBOX.width) * 100;
+              const sy = (sCoord.y / HK_MAP_VIEWBOX.height) * 100;
+              return (
+                <div
+                  data-marker="star-station"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10"
+                  style={{ left: `${sx}%`, top: `${sy}%` }}
+                >
+                  <div className="w-8 h-8 rounded-full border-2 border-[#F5C542] animate-ping opacity-75" />
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <div className="w-5 h-5 rounded-full bg-[#071D17]/92 border border-[#F5C542] shadow-[0_0_14px_#F5C542] flex items-center justify-center">
+                      <Star className="w-3 h-3 fill-[#F5C542] text-[#FFF6DC]" />
+                    </div>
+                  </div>
+                </div>
               );
-            })}
+            })()}
+
+            {/* 2. Target Bounty Marker (Emerald Target-Reticle, Gold Boost when Rolled Over) */}
+            {roomState.targetStation && (() => {
+              const tCoord = getTileCoords(roomState.targetStation.tileId);
+              const tx = (tCoord.x / HK_MAP_VIEWBOX.width) * 100;
+              const ty = (tCoord.y / HK_MAP_VIEWBOX.height) * 100;
+              const boosted =
+                (roomState.targetStation.unclaimedDays ?? 0) >= 1 ||
+                roomState.targetStation.reward >= TARGET_MAX_REWARD;
+              return (
+                <div
+                  data-marker="target-station"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10"
+                  style={{ left: `${tx}%`, top: `${ty}%` }}
+                >
+                  <div
+                    className={`w-8 h-8 rounded-full border-2 animate-ping opacity-70 ${
+                      boosted ? 'border-[#F5D77A]' : 'border-[#34D399]'
+                    }`}
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <div
+                      className={`w-5 h-5 rounded-full bg-[#041813]/92 border flex items-center justify-center ${
+                        boosted
+                          ? 'border-[#F5D77A] shadow-[0_0_14px_rgba(245,215,122,0.85)]'
+                          : 'border-[#34D399] shadow-[0_0_12px_rgba(52,211,153,0.85)]'
+                      }`}
+                    >
+                      <Crosshair className="w-3 h-3 text-[#34D399]" strokeWidth={2.4} />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
-          {/* Quick Region Jump Bar (Top-Left — Unscaled) */}
-          <div className="pointer-events-auto absolute top-2.5 left-2.5 z-30 flex items-center gap-1 rounded-xl bg-[#041411]/90 border border-[#D4AF37]/45 backdrop-blur-md p-1 shadow-lg flex-wrap max-w-[78%]">
+          {/* Row 1 (Top-Left): Compact Side-by-Side Objective Pills (Star + Bounty) */}
+          <div className="pointer-events-auto absolute top-2.5 left-2.5 z-30 flex items-center gap-1.5 rounded-xl bg-[#041411]/92 border border-[#D4AF37]/45 backdrop-blur-md p-1 shadow-lg">
+            {roomState.phase === 'CHOOSING_PATH' && pathChoice && activePlayer && (
+              <div className="px-2 py-1 rounded-lg text-[11px] font-serif-hk font-black bg-[#10B981]/25 border border-[#34D399]/80 text-[#A7F3D0] tabular-nums flex items-center gap-1 whitespace-nowrap">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#34D399] animate-pulse" />
+                <span>
+                  {isMyTurn ? '揀路線' : `${activePlayer.name}`} · {pathChoice.remainingSteps}步
+                </span>
+              </div>
+            )}
+
+            {/* Star Station Pill (Warm Gold Active OR Dimmed Cooldown Countdown) */}
+            {roomState.starStation ? (() => {
+              const sTile = getTileById(roomState.starStation.tileId);
+              if (!sTile) return null;
+              return (
+                <motion.button
+                  key={`star-${sTile.id}`}
+                  type="button"
+                  data-pill="star-station"
+                  title={`星星站：${sTile.name}（停在即得 +1 星）`}
+                  initial={prefersReducedMotion ? false : { scale: 1.09 }}
+                  animate={{ scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 20 }}
+                  onClick={() => {
+                    const coords = getTileCoords(sTile.id);
+                    setFollowMode(false);
+                    setActiveRegion('custom');
+                    setZoom(2.15);
+                    setCameraCenter(coords);
+                  }}
+                  className="px-2 py-1 rounded-lg text-[11px] font-serif-hk font-black bg-[#F5C542]/18 border border-[#F5C542]/80 text-[#FFF6DC] hover:bg-[#F5C542]/30 transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shadow-[0_0_10px_rgba(245,197,66,0.22)]"
+                >
+                  <Star className="w-3 h-3 fill-[#F5C542] text-[#F5C542] shrink-0" />
+                  <span>{sTile.name}</span>
+                </motion.button>
+              );
+            })() : roomState.starRespawnDay != null ? (() => {
+              const daysLeft = Math.max(1, roomState.starRespawnDay - roomState.dayNumber);
+              const tip =
+                roomState.lastStarTileId == null
+                  ? `第 ${STAR_FIRST_SPAWN_DAY} 日起登場`
+                  : `冷卻中 · 第 ${roomState.starRespawnDay} 日登場`;
+              return (
+                <div
+                  data-pill="star-station-cooldown"
+                  title={tip}
+                  className="px-2 py-1 rounded-lg text-[11px] font-serif-hk font-bold bg-[#081F19]/80 border border-[#C5A059]/35 text-[#F4EFE6]/65 tabular-nums flex items-center gap-1 whitespace-nowrap select-none cursor-default"
+                >
+                  <Star className="w-3 h-3 text-[#C5A059]/65 shrink-0" />
+                  <span>{daysLeft}日後</span>
+                </div>
+              );
+            })() : null}
+
+            {/* Target Bounty Pill (Emerald / Gold Rollover) */}
+            {roomState.targetStation && (() => {
+              const target = roomState.targetStation;
+              const tTile = getTileById(target.tileId);
+              if (!tTile) return null;
+              const unclaimedDays = target.unclaimedDays ?? 0;
+              const isCapped = target.reward >= TARGET_MAX_REWARD;
+              const isBoosted = unclaimedDays >= 1 || isCapped;
+              return (
+                <motion.button
+                  key={`target-${target.tileId}-${target.reward}`}
+                  type="button"
+                  data-pill="target-station"
+                  title={`目標賞金：${tTile.name}（停在即獎 +${formatHKD(target.reward)}）`}
+                  initial={isBoosted ? { scale: 1.07 } : false}
+                  animate={{ scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                  onClick={() => {
+                    const coords = getTileCoords(tTile.id);
+                    setFollowMode(false);
+                    setActiveRegion('custom');
+                    setZoom(2.15);
+                    setCameraCenter(coords);
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-serif-hk font-black transition-colors cursor-pointer tabular-nums flex items-center gap-1 whitespace-nowrap ${
+                    isCapped
+                      ? 'bg-gradient-to-r from-[#10B981]/30 to-[#D4AF37]/30 border border-[#F5D77A] text-[#FFF6DC] shadow-[0_0_14px_rgba(245,215,122,0.45)] hover:brightness-110'
+                      : isBoosted
+                        ? 'bg-[#10B981]/22 border border-[#F5D77A]/80 text-[#ECFDF5] shadow-[0_0_10px_rgba(52,211,153,0.3)] hover:bg-[#10B981]/32'
+                        : 'bg-[#10B981]/16 border border-[#34D399]/65 text-[#D1FAE5] hover:bg-[#10B981]/28'
+                  }`}
+                >
+                  <Crosshair className="w-3 h-3 text-[#34D399] shrink-0" />
+                  <span>{tTile.name}</span>
+                  <span className="text-[#34D399]">+{formatHKD(target.reward)}</span>
+                  {isCapped ? (
+                    <span className="px-1 py-0.5 rounded bg-[#D4AF37] text-[#14100A] text-[9px] font-black leading-none">
+                      滿額
+                    </span>
+                  ) : unclaimedDays >= 1 ? (
+                    <span className="px-1 py-0.5 rounded bg-[#D4AF37]/30 border border-[#F5D77A]/60 text-[#FCEBB6] text-[9px] font-bold leading-none">
+                      疊{unclaimedDays}日
+                    </span>
+                  ) : null}
+                </motion.button>
+              );
+            })()}
+          </div>
+
+          {/* Row 2 (Top-Left, Below Objectives): Quick Region Jump Bar — zero collision with Right Toolbar */}
+          <div className="pointer-events-auto absolute top-12 left-2.5 z-25 flex items-center gap-0.5 rounded-xl bg-[#041411]/86 border border-[#D4AF37]/35 backdrop-blur-md p-1 shadow-md">
             {REGION_PRESETS.map((r) => (
               <button
                 key={r.id}
                 type="button"
                 onClick={() => jumpToRegion(r.id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-serif-hk font-bold transition-colors cursor-pointer ${
+                className={`px-2 py-0.5 rounded-lg text-[10.5px] font-serif-hk font-bold transition-colors cursor-pointer whitespace-nowrap ${
                   activeRegion === r.id
                     ? 'bg-[#D4AF37] text-[#14100A]'
                     : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6] hover:bg-[#D4AF37]/15'
@@ -1104,7 +1246,7 @@ export const Board: React.FC<BoardProps> = ({
             <button
               type="button"
               onClick={() => jumpToRegion('follow')}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+              className={`px-2 py-0.5 rounded-lg text-[10.5px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
                 followMode
                   ? 'bg-[#2E7D5B] text-[#F4EFE6]'
                   : 'text-[#6EE7B7] hover:bg-[#2E7D5B]/25'
@@ -1115,28 +1257,19 @@ export const Board: React.FC<BoardProps> = ({
             </button>
           </div>
 
-          {/* Active Filter Banner (Player Territory OR Selected Color Group) */}
-          {(highlightedPlayer || selectedGroup) && (
+          {/* Active Filter Banner (Player Territory) */}
+          {highlightedPlayer && (
             <div className="pointer-events-auto absolute top-14 left-1/2 -translate-x-1/2 z-35 flex items-center gap-2 rounded-full bg-[#041411]/95 border border-[#D4AF37]/70 px-3 py-1 shadow-[0_6px_24px_rgba(0,0,0,0.75)] backdrop-blur-md">
               <span
                 className="w-2.5 h-2.5 rounded-full shrink-0"
-                style={{
-                  backgroundColor: highlightedPlayer
-                    ? highlightedPlayer.color
-                    : COLOR_GROUP_HEX[selectedGroup!],
-                }}
+                style={{ backgroundColor: highlightedPlayer.color }}
               />
               <span className="font-serif-hk font-bold text-[11px] text-[#FCEBB6] whitespace-nowrap">
-                {highlightedPlayer
-                  ? `領地高亮：${highlightedPlayer.name}`
-                  : `地段組別：${COLOR_GROUP_NAMES[selectedGroup!]}`}
+                領地高亮：{highlightedPlayer.name}
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedGroup(null);
-                  onClearPlayerHighlight?.();
-                }}
+                onClick={() => onClearPlayerHighlight?.()}
                 className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[10px] text-[#FAF7F0] flex items-center gap-0.5 cursor-pointer"
               >
                 <X className="w-2.5 h-2.5" />
@@ -1145,60 +1278,9 @@ export const Board: React.FC<BoardProps> = ({
             </div>
           )}
 
-          {/* Subtle Compact Legend Pill (Bottom-Left Inside Map — Unscaled) */}
-          <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-30 rounded-xl bg-[#041411]/88 border border-[#D4AF37]/35 backdrop-blur-md px-2.5 py-1.5 shadow-lg flex flex-col gap-1 max-w-[54%]">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/90 whitespace-nowrap">
-                <span className="w-3.5 h-0 border-t-2 border-dashed border-[#38BDF8]" />
-                <span>跨區接駁／隧道／渡輪</span>
-              </span>
-              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/85 whitespace-nowrap">
-                <span className="w-3.5 h-0 border-t-2 border-dashed border-[#FCEBB6]" />
-                <span>行人轉乘</span>
-              </span>
-              <span className="flex items-center gap-1.5 text-[9.5px] font-serif-hk text-[#FAF7F0]/85 whitespace-nowrap">
-                <span className="w-3.5 h-[4px] rounded-full bg-[#C0392B] flex items-center">
-                  <span className="w-full h-[1.5px] bg-[#FCEBB6]" />
-                </span>
-                <span>山頂纜車</span>
-              </span>
-            </div>
-            <div className="text-[9px] font-serif-hk text-[#FCEBB6]/75 border-t border-[#D4AF37]/15 pt-0.5">
-              旗仔＝已購地 → 樓高＝等級 → 金頂＝最高級 · 標籤左邊色條＝地段組別 · 點選玩家卡可高亮領地
-            </div>
-          </div>
-
-          {/* Right Map Controls: View Mode Toggle + Group Drawer + Zoom (Top-Right — Unscaled) */}
+          {/* Right Map Controls: Station Label Mode + Zoom (Top-Right — Unscaled) */}
           <div className="pointer-events-auto absolute top-2.5 right-2.5 z-35 flex flex-col items-end gap-1.5">
             <div className="flex items-center gap-1.5 flex-wrap justify-end">
-              {/* Route View vs Property Group View Toggle */}
-              <div className="flex items-center rounded-xl bg-[#041411]/92 border border-[#D4AF37]/45 backdrop-blur-md p-0.5 shadow-lg">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('lines')}
-                  className={`px-2 py-1 rounded-lg text-[10.5px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
-                    viewMode === 'lines'
-                      ? 'bg-[#D4AF37] text-[#14100A]'
-                      : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6]'
-                  }`}
-                >
-                  <MapIcon className="w-3 h-3" />
-                  <span>路線視圖</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('groups')}
-                  className={`px-2 py-1 rounded-lg text-[10.5px] font-serif-hk font-bold flex items-center gap-1 transition-colors cursor-pointer ${
-                    viewMode === 'groups'
-                      ? 'bg-[#D4AF37] text-[#14100A]'
-                      : 'text-[#F4EFE6]/80 hover:text-[#FCEBB6]'
-                  }`}
-                >
-                  <Layers className="w-3 h-3" />
-                  <span>地段視圖</span>
-                </button>
-              </div>
-
               {/* Hover-Only vs Show-All Station Labels Toggle */}
               <button
                 type="button"
@@ -1212,20 +1294,6 @@ export const Board: React.FC<BoardProps> = ({
               >
                 <Tag className="w-3 h-3" />
                 <span>{labelMode === 'hover' ? '站名：懸停' : '站名：全顯'}</span>
-              </button>
-
-              {/* Collapsible Group Legend Drawer Button */}
-              <button
-                type="button"
-                onClick={() => setGroupDrawerOpen((o) => !o)}
-                className={`px-2.5 py-1.5 rounded-xl border text-[10.5px] font-serif-hk font-bold flex items-center gap-1 shadow-lg backdrop-blur-md transition-colors cursor-pointer ${
-                  groupDrawerOpen || selectedGroup
-                    ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
-                    : 'bg-[#041411]/92 text-[#FCEBB6] border-[#D4AF37]/45 hover:bg-[#0D2B22]'
-                }`}
-              >
-                <Crown className="w-3 h-3" />
-                <span>地段組別</span>
               </button>
 
               {/* Zoom Controls */}
@@ -1261,135 +1329,13 @@ export const Board: React.FC<BoardProps> = ({
                 </button>
               </div>
             </div>
-
-            {/* Collapsible Property Color Groups Popover Drawer */}
-            {groupDrawerOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="w-[270px] max-h-[58vh] flex flex-col rounded-2xl bg-[#051813]/96 border border-[#D4AF37]/55 shadow-[0_18px_50px_rgba(0,0,0,0.85)] backdrop-blur-xl overflow-hidden"
-              >
-                <div className="px-3 py-2 border-b border-[#D4AF37]/25 flex items-center justify-between">
-                  <span className="font-serif-hk font-bold text-xs text-[#FCEBB6]">
-                    全港地段組別（共 {groupSummaries.length} 組）
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setGroupDrawerOpen(false)}
-                    className="w-5 h-5 rounded-full flex items-center justify-center text-[#F4EFE6]/65 hover:text-[#FCEBB6] hover:bg-white/10 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
-                  {groupSummaries.map((g) => {
-                    const isSelected = selectedGroup === g.group;
-                    return (
-                      <button
-                        key={g.group}
-                        type="button"
-                        onMouseEnter={() => setHoveredGroup(g.group)}
-                        onMouseLeave={() => setHoveredGroup(null)}
-                        onClick={() => jumpToGroup(g.group)}
-                        className={`w-full text-left px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-[#D4AF37]/20 border-[#D4AF37]'
-                            : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.07] hover:border-[#D4AF37]/40'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/25"
-                              style={{ backgroundColor: g.hex }}
-                            />
-                            <span className="font-serif-hk font-bold text-[11px] text-[#FAF7F0] truncate">
-                              {g.name}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {g.isMonopoly && g.monopolyOwner && (
-                              <span
-                                className="text-[9px] px-1 py-0.2 rounded font-bold text-white"
-                                style={{ backgroundColor: g.monopolyOwner.color }}
-                              >
-                                集齊
-                              </span>
-                            )}
-                            <span className="inline-flex items-center gap-[2.5px]">
-                              {g.dots.map((d) => (
-                                <span
-                                  key={d.tileId}
-                                  className="w-2 h-2 rounded-full"
-                                  style={
-                                    d.ownerColor
-                                      ? { backgroundColor: d.ownerColor, border: '0.7px solid #FFF' }
-                                      : { border: `1px solid ${g.hex}`, opacity: 0.7 }
-                                  }
-                                />
-                              ))}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="text-[9.5px] text-[#F4EFE6]/60 mt-0.5 truncate">
-                          {g.tiles.map((t) => t.name).join(' · ')}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
           </div>
         </div>
       </div>
 
       {/* Bottom-Center Pinned Dock (Outside Pan/Zoom/3D Transform — Always Crisp & Clickable) */}
       <div className="pointer-events-auto absolute bottom-2 left-1/2 -translate-x-1/2 z-50 max-w-[96%]">
-        {roomState.phase === 'CHOOSING_PATH' && pathChoice && activePlayer ? (
-          isMyTurn ? (
-            <div className="glass-emerald rounded-2xl px-4 py-2.5 border-2 border-[#34D399]/80 shadow-[0_18px_50px_rgba(0,0,0,0.85),0_0_24px_rgba(52,211,153,0.28)] flex flex-wrap items-center justify-center gap-2.5">
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] uppercase tracking-[0.2em] text-[#6EE7B7] font-semibold">
-                  選擇轉車路線
-                </span>
-                <span className="font-serif-hk font-bold text-xs text-[#FCEBB6]">
-                  {getTileById(pathChoice.fromTileId)?.name}
-                </span>
-                <span className="font-sans-ui tabular-nums text-[10px] px-2 py-0.5 rounded-full bg-[#34D399]/20 border border-[#34D399]/60 text-[#A7F3D0] font-bold">
-                  剩餘 {pathChoice.remainingSteps} 步
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                {(pathChoice.pathOptions ?? []).map((opt) => (
-                  <button
-                    key={opt.tileId}
-                    type="button"
-                    disabled={submittingPath}
-                    onClick={() => handleChoosePathOnce(opt.tileId)}
-                    className="px-3 py-1.5 rounded-xl bg-[#0A221B] hover:bg-[#143D31] active:scale-[0.98] disabled:opacity-45 border border-[#D4AF37]/80 hover:border-[#34D399] text-[#FCEBB6] flex items-center gap-1.5 shadow-md transition-all cursor-pointer whitespace-nowrap"
-                  >
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/70"
-                      style={{ backgroundColor: opt.lineColor }}
-                    />
-                    <span className="font-serif-hk font-black text-xs">往 {opt.name}</span>
-                    <span className="text-[10px] text-[#F4EFE6]/65 font-serif-hk">
-                      （{opt.lineLabel}）
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="glass-emerald rounded-2xl px-5 py-2.5 shadow-[0_18px_48px_rgba(0,0,0,0.8)] flex items-center gap-3">
-              <span className="w-2 h-2 rounded-full bg-[#34D399] animate-pulse" />
-              <span className="text-xs text-[#FCEBB6] font-serif-hk font-bold">
-                {activePlayer.name} 正在「{getTileById(pathChoice.fromTileId)?.name}」選擇轉車路線（剩餘 {pathChoice.remainingSteps} 步）...
-              </span>
-            </div>
-          )
-        ) : roomState.phase === 'ACTION_REQUIRED' && roomState.pendingAction ? (
+        {roomState.phase === 'CHOOSING_PATH' && pathChoice && activePlayer ? null : roomState.phase === 'ACTION_REQUIRED' && roomState.pendingAction ? (
           <ActionModal
             pendingAction={roomState.pendingAction}
             isMyTurn={isMyTurn}
@@ -1429,11 +1375,11 @@ export const Board: React.FC<BoardProps> = ({
                     <button
                       type="button"
                       onClick={onRollDice}
-                      title={activePlayer.inJail ? '擲出 6 點可免費出獄，或繳付 $500 保釋金' : '擲骰前進（1–6 步）'}
+                      title={activePlayer.inJail ? '擲出 ≥10 點可免費出獄，或繳付 $500 保釋金' : '擲骰前進'}
                       className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#E8C663] via-[#D4AF37] to-[#B38928] hover:brightness-110 active:scale-[0.98] text-[#14100A] font-serif-hk font-black text-sm tracking-widest flex items-center gap-2 shadow-[0_8px_24px_rgba(212,175,55,0.35)] transition-all cursor-pointer"
                     >
                       <Dices className="w-4 h-4" />
-                      <span>{activePlayer.inJail ? '擲 6 點出獄' : '擲骰'}</span>
+                      <span>{activePlayer.inJail ? '≥10 點出獄' : '擲骰'}</span>
                     </button>
                   </div>
                 ) : (
@@ -1524,7 +1470,7 @@ export const Board: React.FC<BoardProps> = ({
               t.type === 'go'
                 ? '起點 · 週一派薪息'
                 : t.type === 'jail'
-                  ? '赤柱監獄（探監／收押擲 6 點免費出獄）'
+                  ? '赤柱監獄（探監／收押擲 ≥10 點免費出獄）'
                   : t.type === 'freeParking'
                     ? '維多利亞公園（免費泊車休息）'
                     : t.type === 'chance'
@@ -1590,6 +1536,44 @@ export const Board: React.FC<BoardProps> = ({
                     })}
                   </div>
 
+                  {/* Active Star Station Callout */}
+                  {roomState.starStation && roomState.starStation.tileId === t.id && (
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#F5C542]/18 border border-[#F5C542]/70 text-[10.5px] font-serif-hk font-bold tabular-nums">
+                      <span className="inline-flex items-center gap-1 text-[#FFF6DC]">
+                        <Star className="w-3 h-3 fill-[#F5C542] text-[#F5C542]" />
+                        <span>星星站</span>
+                      </span>
+                      <span className="text-[#F5C542] font-black">+1 星</span>
+                    </div>
+                  )}
+
+                  {/* Active Target Station Bounty Callout */}
+                  {roomState.targetStation && roomState.targetStation.tileId === t.id && (() => {
+                    const tgt = roomState.targetStation;
+                    const days = tgt.unclaimedDays ?? 0;
+                    const capped = tgt.reward >= TARGET_MAX_REWARD;
+                    return (
+                      <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#10B981]/16 border border-[#34D399]/65 text-[10.5px] font-serif-hk font-bold tabular-nums">
+                        <span className="inline-flex items-center gap-1 text-[#D1FAE5]">
+                          <Crosshair className="w-3 h-3 text-[#34D399]" />
+                          <span>目標賞金</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="text-[#34D399] font-black">+{formatHKD(tgt.reward)}</span>
+                          {capped ? (
+                            <span className="px-1 py-0.5 rounded bg-[#D4AF37] text-[#14100A] text-[9px] font-black leading-none">
+                              滿額
+                            </span>
+                          ) : days >= 1 ? (
+                            <span className="px-1 py-0.5 rounded bg-[#D4AF37]/30 border border-[#F5D77A]/60 text-[#FCEBB6] text-[9px] leading-none">
+                              疊{days}日
+                            </span>
+                          ) : null}
+                        </span>
+                      </div>
+                    );
+                  })()}
+
                   {/* Property Group Strip */}
                   {groupColor && groupName && (
                     <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07]">
@@ -1619,25 +1603,33 @@ export const Board: React.FC<BoardProps> = ({
                     </div>
                   )}
 
-                  {/* Price / Rent / Upgrade OR Special Effect */}
+                  {/* Price / Rent / Toll / Weekly Income OR Special Effect */}
                   {t.type === 'property' ? (
-                    <div className="grid grid-cols-3 gap-1.5 text-center font-sans-ui tabular-nums bg-[#04120F] rounded-lg py-1.5 px-1.5 border border-[#D4AF37]/20">
+                    <div className="grid grid-cols-4 gap-1 text-center font-sans-ui tabular-nums bg-[#04120F] rounded-lg py-1.5 px-1 border border-[#D4AF37]/20">
                       <div>
                         <div className="text-[9px] text-[#F4EFE6]/50">地價</div>
-                        <div className="text-[11px] font-bold text-[#FCEBB6]">
+                        <div className="text-[10.5px] font-bold text-[#FCEBB6]">
                           {formatHKD(t.price ?? 0)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[9px] text-[#F4EFE6]/50">現時租金</div>
-                        <div className="text-[11px] font-bold text-[#E8C663]">
-                          {formatHKD(currentRent ?? 0)}
+                        <div className="text-[9px] text-[#F4EFE6]/50">租金</div>
+                        <div className="text-[10.5px] font-bold text-[#E8C663]">
+                          {owner?.inJail ? '$0' : formatHKD(currentRent ?? 0)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[9px] text-[#F4EFE6]/50">加建費</div>
-                        <div className="text-[11px] font-bold text-[#FAF7F0]">
-                          {formatHKD(t.houseCost ?? 0)}
+                        <div className="text-[9px] text-[#F4EFE6]/50">過路</div>
+                        <div className="text-[10.5px] font-bold text-[#FAF7F0]">
+                          {owner?.inJail || !prop || prop.houses < 1
+                            ? '—'
+                            : formatHKD(getPassingTollAmount(t, prop.houses, Boolean(owner && ownedCount === totalInGroup && totalInGroup > 0)))}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] text-[#F4EFE6]/50">週息</div>
+                        <div className="text-[10.5px] font-bold text-[#34D399]">
+                          {owner?.inJail ? '$0' : `+${formatHKD(getWeeklyPropertyIncome(t, prop?.houses ?? 0))}`}
                         </div>
                       </div>
                     </div>
@@ -1660,14 +1652,17 @@ export const Board: React.FC<BoardProps> = ({
                             style={{ backgroundColor: owner.color }}
                           />
                           <span>{owner.name}</span>
+                          {owner.inJail && (
+                            <span className="font-sans-ui text-[9.5px] px-1.5 py-0.5 rounded bg-slate-700/80 text-slate-200">
+                              坐監停租
+                            </span>
+                          )}
                           <span className="font-sans-ui text-[10px] px-1.5 py-0.5 rounded bg-[#D4AF37]/20 text-[#FCEBB6]">
-                            {prop.mortgaged
-                              ? '已按揭'
-                              : prop.houses >= 5
-                                ? '五星酒店'
-                                : prop.houses > 0
-                                  ? `Lv.${prop.houses}`
-                                  : '空地'}
+                            {prop.houses >= 5
+                              ? '五星酒店'
+                              : prop.houses > 0
+                                ? `Lv.${prop.houses}`
+                                : '空地'}
                           </span>
                         </span>
                       ) : (

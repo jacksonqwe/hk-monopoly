@@ -1,13 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { Crown } from 'lucide-react';
-import { getBuildEligibility, getTileById } from '@shared/boardData';
+import { Crown, Star } from 'lucide-react';
+import {
+  TARGET_STARS_TO_WIN,
+  formatHKD,
+  getBuildEligibility,
+  getTileById,
+  resolvePlayerMascotId,
+} from '@shared/boardData';
 import { BoardTileData, CashDeltaEvent } from '@shared/types';
 import { AuctionModal } from './components/AuctionModal';
 import { FeedLogEntry, GameBoard, SalonModalId } from './components/GameBoard';
 import { Lobby } from './components/Lobby';
 import { StockMarketModal } from './components/StockMarketModal';
+import { DebtResolutionModal } from './components/DebtResolutionModal';
+import { DuelModal } from './components/DuelModal';
 import { TitleDeedModal } from './components/TitleDeedModal';
+import { TycoonMascot } from './components/TycoonMascot';
 import { useSocket } from './hooks/useSocket';
 import { useSound } from './hooks/useSound';
 
@@ -183,6 +192,10 @@ export default function App() {
     const map: Record<string, number> = {};
     if (!roomState) return map;
     for (const p of roomState.players) {
+      if (typeof p.netWorth === 'number') {
+        map[p.id] = p.netWorth;
+        continue;
+      }
       let total = p.cash;
       for (const prop of Object.values(roomState.properties)) {
         if (prop.ownerId === p.id) {
@@ -196,7 +209,13 @@ export default function App() {
           total += st.price * h.shares;
         }
       }
-      map[p.id] = total;
+      for (const [code, s] of Object.entries(p.shortPositions ?? {})) {
+        const st = roomState.stocks?.[code];
+        if (st && s.shares > 0) {
+          total += Math.max(0, (2 * s.avgEntryPrice - st.price) * s.shares);
+        }
+      }
+      map[p.id] = Math.round(total);
     }
     return map;
   }, [roomState]);
@@ -219,6 +238,9 @@ export default function App() {
         onReconnect={socket.rejoinSession}
         onDismissReconnect={socket.dismissReconnect}
         onSelectEmblem={socket.selectEmblem}
+        onSelectMascot={socket.selectMascot}
+        remoteCursorsRef={socket.remoteCursorsRef}
+        onEmitCursorLook={socket.emitCursorLook}
         onAddBot={socket.addBot}
         onKickPlayer={socket.kickPlayer}
         onStartGame={socket.startGame}
@@ -277,6 +299,8 @@ export default function App() {
         onAdminCommand={socket.adminCommand}
         onPawnTap={sound.playPawnTap}
         onDiceRattle={sound.playDiceRattle}
+        remoteCursorsRef={socket.remoteCursorsRef}
+        onEmitCursorLook={socket.emitCursorLook}
       />
 
       {/* Explicit Forfeit & Leave Confirmation Modal */}
@@ -348,11 +372,48 @@ export default function App() {
               sound.playStockChime();
               socket.sellStock(code, shares);
             }}
+            onShortStock={(code, shares) => {
+              sound.playStockChime();
+              socket.shortStock(code, shares);
+            }}
+            onCoverShort={(code, shares) => {
+              sound.playStockChime();
+              socket.coverShort(code, shares);
+            }}
             onToggleReady={socket.marketReady}
             onClose={() => setActiveSalonModal(null)}
           />
         )}
       </AnimatePresence>
+
+      {/* Mid-Move Encounter Duel Modal */}
+      {roomState.activeDuel && (
+        <DuelModal
+          duel={roomState.activeDuel}
+          players={roomState.players}
+          currentPlayerId={socket.playerId}
+          sound={sound}
+          onOfferAction={socket.duelOfferAction}
+          onRespond={socket.duelRespond}
+          onPracticeReady={socket.duelPracticeReady}
+          onSubmitAction={socket.duelSubmitAction}
+        />
+      )}
+
+      {/* Manual Debt & Liquidation Modal */}
+      <DebtResolutionModal
+        pendingDebt={roomState.pendingDebt}
+        players={roomState.players}
+        currentPlayerId={socket.playerId}
+        properties={roomState.properties}
+        stocks={roomState.stocks}
+        onSellStock={(stockId, qty) => socket.debtSellStock(stockId, qty)}
+        onCloseShort={(stockId, qty) => socket.debtCloseShort(stockId, qty)}
+        onSellHouse={(tileId) => socket.debtSellHouse(tileId)}
+        onSellProperty={(tileId) => socket.debtSellProperty(tileId)}
+        onSettle={() => socket.debtSettle()}
+        onDeclareBankrupt={() => socket.debtDeclareBankrupt()}
+      />
 
       {/* Physical Title Deed Card Modal */}
       <TitleDeedModal
@@ -364,27 +425,129 @@ export default function App() {
         isOwnedByMe={Boolean(selectedProp && socket.playerId && selectedProp.ownerId === socket.playerId)}
         buildEligibility={selectedBuildEligibility}
         onBuildHouse={(tileId) => socket.buildHouse(tileId)}
+        onSellProperty={(tileId) => socket.sellProperty(tileId)}
         onClose={() => setSelectedTile(null)}
       />
 
       {/* Game Over Victory Overlay */}
-      {roomState.phase === 'GAME_OVER' && winner && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="ivory-paper-bg border-2 border-[#D4AF37] rounded-xl p-8 max-w-sm w-full text-center text-[#1E1B18] shadow-2xl">
-            <Crown className="w-12 h-12 text-[#D4AF37] mx-auto" />
-            <div className="text-xs uppercase tracking-[0.28em] text-[#7C4D3A] mt-3">VICTORY</div>
-            <h2 className="font-serif-hk font-black text-3xl mt-1">新一代香江大亨</h2>
-            <p className="font-serif-hk font-bold text-xl text-[#0E2A22] mt-3">{winner.name}</p>
-            <button
-              type="button"
-              onClick={socket.leaveSession}
-              className="mt-6 w-full py-2.5 rounded-lg bg-[#0E2A22] text-[#FCEBB6] border border-[#D4AF37] font-serif-hk font-bold text-sm tracking-widest cursor-pointer"
-            >
-              返回大廳
-            </button>
+      {roomState.phase === 'GAME_OVER' && winner && (() => {
+        const isStarWin = roomState.winReason === 'STARS';
+        const targetStars = roomState.targetStarsToWin ?? TARGET_STARS_TO_WIN;
+        const rankedPlayers = [...roomState.players].sort((a, b) => {
+          if (a.id === winner.id) return -1;
+          if (b.id === winner.id) return 1;
+          if (a.isBankrupt !== b.isBankrupt) return a.isBankrupt ? 1 : -1;
+          if (isStarWin && (b.stars ?? 0) !== (a.stars ?? 0)) return (b.stars ?? 0) - (a.stars ?? 0);
+          return (netWorthByPlayer[b.id] ?? b.cash) - (netWorthByPlayer[a.id] ?? a.cash);
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div className="relative w-full max-w-md rounded-2xl bg-[#071D17] border-2 border-[#D4AF37] p-1 shadow-[0_28px_90px_rgba(0,0,0,0.85),0_0_50px_rgba(212,175,55,0.22)] text-[#F4EFE6]">
+              <div className="rounded-xl border border-[#D4AF37]/45 bg-gradient-to-b from-[#0D3528] via-[#071E17] to-[#04120E] px-6 py-6 text-center">
+                {/* Victory Badge */}
+                <div className="flex items-center justify-center gap-2">
+                  {isStarWin ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#D4AF37]/25 border border-[#F5D77A] text-[#FFF6DC] text-xs font-serif-hk font-black shadow-[0_0_20px_rgba(245,215,122,0.35)]">
+                      <Star className="w-3.5 h-3.5 fill-[#F5D77A] text-[#F5D77A]" />
+                      <span>
+                        {winner.stars ?? targetStars}/{targetStars} 星
+                      </span>
+                    </span>
+                  ) : (
+                    <Crown className="w-9 h-9 text-[#F5D77A] drop-shadow-[0_0_14px_rgba(245,215,122,0.4)]" />
+                  )}
+                </div>
+
+                <h2 className="font-serif-hk font-black text-2xl text-[#FFF6DC] mt-3">
+                  {isStarWin ? '集齊星星 · 奪得香港大亨' : '資金制霸 · 對手全數破產'}
+                </h2>
+
+                {/* Winner Mascot Showcase */}
+                <div className="mt-4 flex flex-col items-center">
+                  <div
+                    className="rounded-full p-1"
+                    style={{
+                      border: `2.5px solid ${winner.color}`,
+                      boxShadow: `0 0 22px ${winner.color}66`,
+                    }}
+                  >
+                    <TycoonMascot
+                      playerId={winner.id}
+                      mascotId={resolvePlayerMascotId(winner.mascotId, winner.seatIndex)}
+                      accentColor={winner.color}
+                      mood="happy"
+                      sizePx={72}
+                      interactive={false}
+                    />
+                  </div>
+                  <div className="font-serif-hk font-black text-xl text-[#FCEBB6] mt-2">
+                    {winner.name}
+                  </div>
+                </div>
+
+                {/* Ranked Final Standings */}
+                <div className="mt-4 space-y-1.5 text-left">
+                  {rankedPlayers.map((p, idx) => {
+                    const isWin = p.id === winner.id;
+                    const nw = netWorthByPlayer[p.id] ?? p.cash;
+                    const propsCount = propertyCounts[p.id] ?? 0;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
+                          isWin
+                            ? 'bg-[#D4AF37]/18 border-[#F5D77A]/70'
+                            : 'bg-[#041410]/80 border-[#D4AF37]/20 opacity-85'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-4 text-center font-sans-ui tabular-nums font-bold text-[#D4AF37]">
+                            {idx + 1}
+                          </span>
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: p.color }}
+                          />
+                          <span className="font-serif-hk font-bold text-[#FAF7F0] truncate">
+                            {p.name}
+                          </span>
+                          {p.isBankrupt && (
+                            <span className="text-[9.5px] px-1 rounded bg-[#7F1D1D]/60 text-[#FECACA]">
+                              破產
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2.5 font-sans-ui tabular-nums text-[11px] shrink-0">
+                          <span className="inline-flex items-center gap-0.5 text-[#F5D77A] font-bold">
+                            <Star className="w-3 h-3 fill-[#F5D77A] text-[#F5D77A]" />
+                            {p.stars ?? 0}/{targetStars}
+                          </span>
+                          <span className="text-[#FCEBB6] font-bold" title="總淨值">
+                            {formatHKD(nw)}
+                          </span>
+                          <span className="text-[#34D399]" title="現金">
+                            {formatHKD(p.cash)}
+                          </span>
+                          <span className="text-[#F4EFE6]/65">{propsCount}契</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={socket.leaveSession}
+                  className="mt-5 w-full py-2.5 rounded-xl bg-gradient-to-r from-[#E8C663] via-[#D4AF37] to-[#B38928] hover:brightness-110 text-[#14100A] font-serif-hk font-black text-sm tracking-widest cursor-pointer shadow-lg transition-all"
+                >
+                  返回大廳
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </>
   );
 }

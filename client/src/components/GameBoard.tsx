@@ -3,19 +3,18 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
   Bot,
-  Box,
   Building2,
   Calendar,
   Crown,
   Eye,
   Gavel,
   Hammer,
-  Layers,
   Lock,
   LogOut,
   Receipt,
   Shield,
   Sparkles,
+  Star,
   TrendingDown,
   TrendingUp,
   Volume2,
@@ -23,13 +22,16 @@ import {
   WifiOff,
   Wrench,
 } from 'lucide-react';
-import { formatHKD } from '@shared/boardData';
+import { PAWN_PRESETS, TARGET_STARS_TO_WIN, formatHKD, resolvePlayerMascotId } from '@shared/boardData';
 import { HK_STOCKS, SPECIAL_ITEMS, getDayScheduleInfo, getStockPeriodChange } from '@shared/phase2Data';
 import { AdminActionType, BoardTileData, CashDeltaEvent, PlayerState, PropertyColorGroup, RoomState, SpecialItemType, ToastEvent } from '@shared/types';
 import { AdminPanel } from './AdminPanel';
 import { Board } from './Board';
 import { CardRevealOverlay } from './CardRevealOverlay';
 import { AntiqueRevealOverlay } from './AntiqueRevealOverlay';
+import { DayTransitionBanner } from './DayTransitionBanner';
+import { CashEventOverlay } from './CashEventOverlay';
+import { MascotMood, RemoteCursorMapRef, TycoonMascot } from './TycoonMascot';
 import { EventToast } from './EventToast';
 import { LandingTicketBanner } from './LandingTicketBanner';
 import { PlayerPortfolioModal } from './PlayerPortfolioModal';
@@ -74,6 +76,8 @@ interface GameBoardProps {
   onAdminCommand: (action: AdminActionType, payload?: Record<string, unknown>) => void;
   onPawnTap: () => void;
   onDiceRattle: () => void;
+  remoteCursorsRef?: RemoteCursorMapRef;
+  onEmitCursorLook?: (nx: number, ny: number) => void;
 }
 
 const LeaderboardPlayerCard: React.FC<{
@@ -93,6 +97,10 @@ const LeaderboardPlayerCard: React.FC<{
   onOpenPortfolio: (playerId: string) => void;
   onToggleAutoPlay: () => void;
   onUseItem: (itemId: string) => void;
+  mood: MascotMood;
+  mascotSizePx: number;
+  remoteCursorsRef?: RemoteCursorMapRef;
+  onEmitCursorLook?: (nx: number, ny: number) => void;
 }> = ({
   player,
   rank,
@@ -110,6 +118,10 @@ const LeaderboardPlayerCard: React.FC<{
   onOpenPortfolio,
   onToggleAutoPlay,
   onUseItem,
+  mood,
+  mascotSizePx,
+  remoteCursorsRef,
+  onEmitCursorLook,
 }) => {
   const [progress, setProgress] = useState(1);
 
@@ -162,15 +174,21 @@ const LeaderboardPlayerCard: React.FC<{
         }
       >
         <div className="flex items-center gap-2.5">
-          {/* Avatar + 30s SVG Turn-Timer Ring */}
-          <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
-            <svg className="absolute inset-0 w-12 h-12 -rotate-90" viewBox="0 0 48 48">
+          {/* Embedded Live Cursor-Tracking Tycoon Mascot + Turn-Timer Ring */}
+          <div
+            className="relative shrink-0 flex items-center justify-center"
+            style={{ width: mascotSizePx + 8, height: mascotSizePx + 8 }}
+          >
+            <svg
+              className="absolute inset-0 w-full h-full -rotate-90"
+              viewBox="0 0 48 48"
+            >
               <circle
                 cx="24"
                 cy="24"
                 r={radius}
                 fill="none"
-                stroke="rgba(212, 175, 55, 0.18)"
+                stroke="rgba(212, 175, 55, 0.2)"
                 strokeWidth="2.5"
               />
               {isActive && turnExpiresAt && (
@@ -188,11 +206,20 @@ const LeaderboardPlayerCard: React.FC<{
                 />
               )}
             </svg>
-            <div className="w-9 h-9 rounded-full bg-[#F4EFE6]/95 border border-[#D4AF37]/70 flex items-center justify-center shadow-inner">
-              <ChessPawnSvg emblem={player.emblem} color={player.color} className="w-5 h-5" />
-            </div>
+            <TycoonMascot
+              playerId={player.id}
+              mascotId={resolvePlayerMascotId(player.mascotId, player.seatIndex)}
+              accentColor={player.color}
+              mood={mood}
+              isSelf={isSelf}
+              isBot={player.isBot}
+              isActive={isActive}
+              sizePx={mascotSizePx}
+              remoteCursorsRef={remoteCursorsRef}
+              onEmitCursorLook={isSelf ? onEmitCursorLook : undefined}
+            />
             {/* Rank badge */}
-            <span className="absolute -top-1 -left-1 w-4 h-4 rounded-full bg-[#061511] border border-[#D4AF37]/70 text-[9px] font-sans-ui tabular-nums font-bold text-[#FCEBB6] flex items-center justify-center">
+            <span className="absolute -top-0.5 -left-0.5 w-4 h-4 rounded-full bg-[#061511] border border-[#D4AF37]/80 text-[9px] font-sans-ui tabular-nums font-bold text-[#FCEBB6] flex items-center justify-center shadow">
               {rank}
             </span>
           </div>
@@ -200,6 +227,12 @@ const LeaderboardPlayerCard: React.FC<{
           {/* Wealth Details */}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1">
+              <span
+                title={`棋子：${PAWN_PRESETS.find((x) => x.id === player.emblem)?.label ?? '皇冠'}`}
+                className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#061813] border border-[#D4AF37]/45 shrink-0"
+              >
+                <ChessPawnSvg emblem={player.emblem} color={player.color} className="w-3 h-3" />
+              </span>
               <span className="font-serif-hk font-bold text-xs sm:text-sm text-[#F4EFE6] truncate">
                 {player.name}
               </span>
@@ -258,6 +291,30 @@ const LeaderboardPlayerCard: React.FC<{
               <Building2 className="w-3 h-3 text-[#D4AF37]" />
               <span>{propertyCount} 地契</span>
             </button>
+            {(() => {
+              const stars = player.stars ?? 0;
+              const isMatchPoint = !player.isBankrupt && stars >= TARGET_STARS_TO_WIN - 1;
+              return (
+                <span
+                  title={`已集齊 ${stars}/${TARGET_STARS_TO_WIN} 粒星`}
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border font-sans-ui tabular-nums font-bold text-[10px] ${
+                    isMatchPoint
+                      ? 'bg-[#D4AF37]/28 border-[#F5D77A] text-[#FFF6DC] shadow-[0_0_10px_rgba(245,215,122,0.4)] animate-pulse'
+                      : 'bg-[#D4AF37]/12 border-[#D4AF37]/35 text-[#FCEBB6]'
+                  }`}
+                >
+                  <Star className="w-2.5 h-2.5 fill-[#F5D77A] text-[#F5D77A]" />
+                  <span>
+                    {stars}/{TARGET_STARS_TO_WIN}
+                  </span>
+                  {isMatchPoint && (
+                    <span className="ml-0.5 px-1 rounded bg-[#D4AF37] text-[#14100A] text-[8.5px] font-serif-hk font-black leading-tight">
+                      聽牌
+                    </span>
+                  )}
+                </span>
+              );
+            })()}
             {!player.isBankrupt && (
               <button
                 type="button"
@@ -400,9 +457,9 @@ export const GameBoard: React.FC<GameBoardProps> = ({
   onAdminCommand,
   onPawnTap,
   onDiceRattle,
+  remoteCursorsRef,
+  onEmitCursorLook,
 }) => {
-  // Default to crisp 2D flat view so top-row stations stay full-size; 3D gentle tilt toggle available anytime
-  const [is3DView, setIs3DView] = useState(false);
   const [hoveredPlayerId, setHoveredPlayerId] = useState<string | null>(null);
   const [pinnedPlayerId, setPinnedPlayerId] = useState<string | null>(null);
   const [pulsedPlayerId, setPulsedPlayerId] = useState<string | null>(null);
@@ -476,9 +533,17 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     crimson: 'text-[#FECACA]',
   };
 
+  const latestFlash = roomState.stockFlashes?.[0] ?? null;
   const activeToast: ToastEvent | null = errorToast
     ? { id: `err-${errorToast}`, message: errorToast, tone: 'crimson', timestamp: Date.now() }
-    : roomState.lastToast;
+    : latestFlash
+      ? {
+          id: latestFlash.id,
+          message: `股價快訊 · ${latestFlash.headline}`,
+          tone: latestFlash.tone,
+          timestamp: latestFlash.timestamp,
+        }
+      : null;
 
   return (
     <div className="h-screen w-screen overflow-hidden salon-velvet-bg flex">
@@ -499,6 +564,15 @@ export const GameBoard: React.FC<GameBoardProps> = ({
         currentPlayerId={playerId}
         onConfirmCard={onConfirmCard}
         onPulsePlayer={triggerPlayerPulse}
+      />
+
+      {/* Centered Luxury 1.8s New-Day Transition Card */}
+      <DayTransitionBanner dayTransition={roomState.dayTransition} />
+
+      {/* Centered Cash-Event Banner (Rent Paid/Received/Waived & Private Monday Payout) */}
+      <CashEventOverlay
+        event={roomState.cashBannerEvent}
+        blockedByDayTransition={Boolean(roomState.dayTransition)}
       />
 
       {/* Center-Screen Antique Blind-Appraisal Certificate Reveal */}
@@ -541,29 +615,51 @@ export const GameBoard: React.FC<GameBoardProps> = ({
         </div>
 
         <div className="mt-3 flex-1 overflow-y-auto luxury-scroll space-y-2.5 pr-0.5">
-          {rankedPlayers.map((player, idx) => (
-            <LeaderboardPlayerCard
-              key={player.id}
-              player={player}
-              rank={idx + 1}
-              isActive={activePlayer?.id === player.id && roomState.phase !== 'GAME_OVER'}
-              isSelf={player.id === playerId}
-              isTerritoryPinned={pinnedPlayerId === player.id}
-              isPulsing={pulsedPlayerId === player.id}
-              propertyCount={propertyCounts[player.id] ?? 0}
-              netWorth={netWorthByPlayer[player.id] ?? player.cash}
-              turnExpiresAt={roomState.turnExpiresAt}
-              turnDurationMs={roomState.turnDurationMs}
-              latestDelta={latestDeltaByPlayer[player.id] ?? null}
-              onHoverTerritory={setHoveredPlayerId}
-              onTogglePinTerritory={(pid) =>
-                setPinnedPlayerId((cur) => (cur === pid ? null : pid))
-              }
-              onOpenPortfolio={(pid) => setPortfolioPlayerId(pid)}
-              onToggleAutoPlay={onToggleAutoPlay}
-              onUseItem={onUseItem}
-            />
-          ))}
+          {rankedPlayers.map((player, idx) => {
+            const isPlayerActive = activePlayer?.id === player.id && roomState.phase !== 'GAME_OVER';
+            const delta = latestDeltaByPlayer[player.id] ?? null;
+            let pMood: MascotMood = 'idle';
+            if (player.inJail) {
+              pMood = 'jailed';
+            } else if (roomState.pendingDebt?.debtorId === player.id) {
+              pMood = 'shocked';
+            } else if (delta && delta.amount > 0) {
+              pMood = 'happy';
+            } else if (delta && delta.amount < 0) {
+              pMood = 'shocked';
+            } else if (isPlayerActive && roomState.phase === 'CHOOSING_PATH') {
+              pMood = 'focused';
+            }
+            const mascotSizePx = rankedPlayers.length <= 2 ? 58 : 48;
+
+            return (
+              <LeaderboardPlayerCard
+                key={player.id}
+                player={player}
+                rank={idx + 1}
+                isActive={isPlayerActive}
+                isSelf={player.id === playerId}
+                isTerritoryPinned={pinnedPlayerId === player.id}
+                isPulsing={pulsedPlayerId === player.id}
+                propertyCount={propertyCounts[player.id] ?? 0}
+                netWorth={netWorthByPlayer[player.id] ?? player.cash}
+                turnExpiresAt={roomState.turnExpiresAt}
+                turnDurationMs={roomState.turnDurationMs}
+                latestDelta={delta}
+                mood={pMood}
+                mascotSizePx={mascotSizePx}
+                remoteCursorsRef={remoteCursorsRef}
+                onEmitCursorLook={onEmitCursorLook}
+                onHoverTerritory={setHoveredPlayerId}
+                onTogglePinTerritory={(pid) =>
+                  setPinnedPlayerId((cur) => (cur === pid ? null : pid))
+                }
+                onOpenPortfolio={(pid) => setPortfolioPlayerId(pid)}
+                onToggleAutoPlay={onToggleAutoPlay}
+                onUseItem={onUseItem}
+              />
+            );
+          })}
         </div>
       </aside>
 
@@ -602,7 +698,6 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* 3D 視角 / 2D 俯視 Toggle */}
             {roomState.adminEnabled && (
               <button
                 type="button"
@@ -618,25 +713,6 @@ export const GameBoard: React.FC<GameBoardProps> = ({
                 <span>QA</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setIs3DView((v) => !v)}
-              className="h-8 px-3 rounded-full bg-[#0A221B]/90 border border-[#D4AF37]/50 hover:border-[#D4AF37] text-[#FCEBB6] text-[11px] font-serif-hk font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
-              title="切換 3D 桌面視角或 2D 平面俯視"
-            >
-              {is3DView ? (
-                <>
-                  <Box className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span>3D 視角</span>
-                </>
-              ) : (
-                <>
-                  <Layers className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span>2D 俯視</span>
-                </>
-              )}
-            </button>
 
             <button
               type="button"
@@ -661,38 +737,38 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           </div>
         </header>
 
-        {/* Warm Chandelier Spotlight + 3D Board Tabletop */}
-        <div className="flex-1 min-h-0 flex items-center justify-center relative overflow-hidden">
-          {/* Reopen Collective Market Banner when minimized during MARKET_SESSION (placed clearly below map toolbar) */}
-          {isMarketSessionActive && activeSalonModal !== 'stocks' && (
-            <div className="absolute top-14 left-1/2 -translate-x-1/2 z-40 glass-emerald rounded-full px-3.5 py-1.5 border border-[#D4AF37] shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex items-center gap-2.5 whitespace-nowrap">
-              <span className="w-2 h-2 rounded-full bg-[#34D399] animate-ping" />
-              <span className="font-serif-hk font-bold text-xs text-[#FCEBB6] whitespace-nowrap">
-                星期一港股集體開市進行中
-              </span>
+        {/* Dedicated Non-Overlapping Monday Collective Market Strip (Between Header and Map) */}
+        {isMarketSessionActive && activeSalonModal !== 'stocks' && (
+          <div className="shrink-0 px-4 py-1.5 bg-[#072119]/95 border-b border-[#D4AF37]/45 flex items-center justify-center gap-3 z-30">
+            <span className="w-2 h-2 rounded-full bg-[#34D399] animate-ping shrink-0" />
+            <span className="font-serif-hk font-bold text-xs text-[#FCEBB6] whitespace-nowrap">
+              週一港股集體開市進行中
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenSalonModal('stocks')}
+              className="px-3 py-0.5 rounded-full bg-[#D4AF37] text-[#14100A] font-serif-hk font-black text-xs hover:brightness-110 transition-all cursor-pointer"
+            >
+              返回交易所
+            </button>
+            {!isMeMarketReady && (
               <button
                 type="button"
-                onClick={() => onOpenSalonModal('stocks')}
-                className="px-3 py-1 rounded-full bg-[#D4AF37] text-[#14100A] font-serif-hk font-black text-xs hover:brightness-110 transition-all cursor-pointer"
+                onClick={onMarketReady}
+                className="px-3 py-0.5 rounded-full bg-[#2E7D5B] text-[#F4EFE6] font-serif-hk font-bold text-xs hover:brightness-110 transition-all cursor-pointer"
               >
-                返回交易所
+                直接準備
               </button>
-              {!isMeMarketReady && (
-                <button
-                  type="button"
-                  onClick={onMarketReady}
-                  className="px-3 py-1 rounded-full bg-[#2E7D5B] text-[#F4EFE6] font-serif-hk font-bold text-xs hover:brightness-110 transition-all cursor-pointer"
-                >
-                  直接準備
-                </button>
-              )}
-            </div>
-          )}
+            )}
+          </div>
+        )}
+
+        {/* Warm Chandelier Spotlight + Flat 2D Board Tabletop */}
+        <div className="flex-1 min-h-0 flex items-center justify-center relative overflow-hidden">
 
           <Board
             roomState={roomState}
             playerId={playerId}
-            is3DView={is3DView}
             highlightedPlayerId={highlightedPlayerId}
             selectedTileGroup={selectedTileGroup}
             onClearPlayerHighlight={() => {
@@ -857,34 +933,30 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           </div>
         </div>
 
-        {/* Bottom: Scrollable 即時戰報 (Live Game Feed) */}
+        {/* Bottom: Compact Public 股價快訊 (Stock Price Flash News ONLY) */}
         <div className="pt-3 flex-1 min-h-0 flex flex-col">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[10px] font-serif-hk font-bold text-[#FCEBB6] tracking-wider flex items-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-[#D4AF37]" />
-              即時戰報
+              股價快訊
             </span>
-            <span className="text-[9px] text-[#F4EFE6]/40 tracking-wider">戰報</span>
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto luxury-scroll space-y-1.5 pr-1">
-            {feedLogs.length === 0 ? (
-              <div className="text-center text-[11px] text-[#F4EFE6]/35 py-6">
-                牌局剛開局，靜待大亨出手...
+            {!roomState.stockFlashes || roomState.stockFlashes.length === 0 ? (
+              <div className="text-center text-[11px] text-[#F4EFE6]/35 py-4">
+                暫無快訊
               </div>
             ) : (
-              feedLogs.map((entry) => (
+              roomState.stockFlashes.slice(0, 5).map((entry) => (
                 <div
                   key={entry.id}
-                  className="rounded-lg bg-[#061611]/75 border border-[#D4AF37]/15 px-2.5 py-2 text-[11px] leading-snug"
+                  className="rounded-lg bg-[#061611]/75 border border-[#D4AF37]/15 px-2.5 py-1.5 text-[11px] leading-snug"
                 >
-                  <div className="flex items-start gap-2">
-                    <span className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${toneDot[entry.tone]}`} />
-                    <div className="min-w-0 flex-1">
-                      <div className={toneText[entry.tone]}>{entry.message}</div>
-                      <div className="font-sans-ui tabular-nums text-[9px] text-[#F4EFE6]/35 mt-0.5">
-                        {entry.timeLabel}
-                      </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${toneDot[entry.tone]}`} />
+                    <div className={`min-w-0 flex-1 truncate font-sans-ui tabular-nums ${toneText[entry.tone]}`}>
+                      {entry.headline}
                     </div>
                   </div>
                 </div>

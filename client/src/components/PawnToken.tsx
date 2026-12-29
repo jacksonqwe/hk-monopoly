@@ -10,7 +10,6 @@ interface PawnTokenProps {
   hopTick: number;
   isHopping: boolean;
   isActive: boolean;
-  is3DView: boolean;
   offsetX: number;
   offsetY: number;
 }
@@ -22,7 +21,6 @@ export const PawnToken: React.FC<PawnTokenProps> = ({
   hopTick,
   isHopping,
   isActive,
-  is3DView,
   offsetX,
   offsetY,
 }) => {
@@ -42,17 +40,8 @@ export const PawnToken: React.FC<PawnTokenProps> = ({
         x: { type: 'spring', stiffness: 300, damping: 22 },
         y: { type: 'spring', stiffness: 300, damping: 22 },
       }}
-      style={{
-        transformStyle: 'preserve-3d',
-      }}
     >
-      <div
-        className="relative flex flex-col items-center justify-center"
-        style={{
-          transform: is3DView ? 'rotateX(-18deg) translateY(-5px)' : 'none',
-          transition: 'transform 0.55s ease',
-        }}
-      >
+      <div className="relative flex flex-col items-center justify-center">
         {/* Ground contact shadow that shrinks when hopping */}
         <motion.span
           animate={{

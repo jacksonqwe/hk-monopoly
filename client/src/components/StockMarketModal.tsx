@@ -39,6 +39,8 @@ interface StockMarketModalProps {
   isMyTurn: boolean;
   onBuyStock: (code: string, shares: number) => void;
   onSellStock: (code: string, shares: number) => void;
+  onShortStock: (code: string, shares: number) => void;
+  onCoverShort: (code: string, shares: number) => void;
   onToggleReady: () => void;
   onClose: () => void;
 }
@@ -401,13 +403,16 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
   isMyTurn,
   onBuyStock,
   onSellStock,
+  onShortStock,
+  onCoverShort,
   onToggleReady,
   onClose,
 }) => {
   const [selectedCode, setSelectedCode] = useState<string>(HK_STOCKS[0].code);
   const [chartType, setChartType] = useState<'kline' | 'line'>('kline');
+  const [tradeMode, setTradeMode] = useState<'long' | 'short'>('long');
   const [lotSize, setLotSize] = useState<number | 'ALL'>(5);
-  const [secondsLeft, setSecondsLeft] = useState<number>(45);
+  const [secondsLeft, setSecondsLeft] = useState<number>(75);
 
   const isCollectiveOpen = Boolean(marketSession?.active);
   const isWeekdayOpen = dayOfWeek >= 1 && dayOfWeek <= 5;
@@ -440,6 +445,7 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
   );
 
   const holdings = player?.holdings ?? {};
+  const shortPositions = player?.shortPositions ?? {};
   let totalMarketVal = 0;
   let totalCostBasis = 0;
   for (const [code, h] of Object.entries(holdings)) {
@@ -449,12 +455,29 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
       totalCostBasis += h.avgCost * h.shares;
     }
   }
-  const totalPnl = totalMarketVal - totalCostBasis;
-  const totalPnlPct = totalCostBasis > 0 ? (totalPnl / totalCostBasis) * 100 : 0;
+  let totalShortEquity = 0;
+  let totalShortCollateral = 0;
+  for (const [code, s] of Object.entries(shortPositions)) {
+    const st = stocks[code];
+    if (st && s.shares > 0) {
+      totalShortEquity += Math.max(0, (2 * s.avgEntryPrice - st.price) * s.shares);
+      totalShortCollateral += s.avgEntryPrice * s.shares;
+    }
+  }
+  const combinedPortfolioVal = Math.round(totalMarketVal + totalShortEquity);
+  const combinedCostBasis = totalCostBasis + totalShortCollateral;
+  const totalPnl = combinedPortfolioVal - combinedCostBasis;
+  const totalPnlPct = combinedCostBasis > 0 ? (totalPnl / combinedCostBasis) * 100 : 0;
 
   const selectedStock = stocks[selectedCode] ?? stocks[HK_STOCKS[0].code];
   const selectedDay = selectedStock ? getStockDayChange(selectedStock) : null;
   const selectedHolding = selectedStock ? holdings[selectedStock.code] : undefined;
+  const selectedShort = selectedStock ? shortPositions[selectedStock.code] : undefined;
+  const selectedShortPnl =
+    selectedShort && selectedStock
+      ? Math.round((selectedShort.avgEntryPrice - selectedStock.price) * selectedShort.shares)
+      : 0;
+  const selectedShortLiqPrice = selectedShort ? Math.round(selectedShort.avgEntryPrice * 2) : 0;
   const selectedCandle =
     selectedStock?.candles && selectedStock.candles.length > 0
       ? selectedStock.candles[selectedStock.candles.length - 1]
@@ -464,8 +487,11 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
     player && selectedStock ? Math.floor(player.cash / selectedStock.price) : 0;
   const buyQty = lotSize === 'ALL' ? maxBuyQty : lotSize;
   const sellQty = lotSize === 'ALL' ? selectedHolding?.shares ?? 0 : lotSize;
+  const coverQty = lotSize === 'ALL' ? selectedShort?.shares ?? 0 : Math.min(lotSize, selectedShort?.shares ?? 0);
   const canBuySelected = canExecuteTrade && buyQty > 0 && Boolean(player && selectedStock && player.cash >= buyQty * selectedStock.price);
   const canSellSelected = canExecuteTrade && sellQty > 0 && (selectedHolding?.shares ?? 0) >= sellQty;
+  const canShortSelected = canExecuteTrade && buyQty > 0 && Boolean(player && selectedStock && player.cash >= buyQty * selectedStock.price);
+  const canCoverSelected = canExecuteTrade && coverQty > 0 && (selectedShort?.shares ?? 0) >= coverQty;
 
   const activeTipCode = player?.insiderTip?.stockCode ?? null;
 
@@ -550,15 +576,15 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
             <div>
               <div
                 className="text-[10px] text-[#F4EFE6]/55"
-                title={`逢週一開市前派 ${Math.round(WEEKLY_DIVIDEND_RATE * 100)}% 息`}
+                title={`僅多倉計息 · 週一開市前派 ${Math.round(WEEKLY_DIVIDEND_RATE * 100)}% 息`}
               >
                 持倉
               </div>
               <div className="font-sans-ui tabular-nums font-bold text-sm text-[#FAF7F0]">
-                {formatHKD(totalMarketVal)}
+                {formatHKD(combinedPortfolioVal)}
               </div>
             </div>
-            {totalCostBasis > 0 && (
+            {combinedCostBasis > 0 && (
               <div>
                 <div className="text-[10px] text-[#F4EFE6]/55">盈虧</div>
                 <div
@@ -776,49 +802,124 @@ export const StockMarketModal: React.FC<StockMarketModalProps> = ({
               />
 
               {/* Order Execution Bar */}
-              <div className="rounded-xl bg-[#041411]/90 border border-[#D4AF37]/30 p-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[10.5px] text-[#F4EFE6]/60 mr-1">手數：</span>
-                  {([1, 5, 10, 'ALL'] as const).map((lot) => (
+              <div className="rounded-xl bg-[#041411]/90 border border-[#D4AF37]/30 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Always-visible 買升 | 買跌 Segmented Toggle */}
+                  <div className="inline-flex rounded-lg bg-[#081F19] border border-[#D4AF37]/35 p-0.5">
                     <button
-                      key={String(lot)}
                       type="button"
-                      onClick={() => setLotSize(lot)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-sans-ui tabular-nums font-bold border transition-colors cursor-pointer ${
-                        lotSize === lot
-                          ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
-                          : 'bg-[#081F19] text-[#F4EFE6]/80 border-[#D4AF37]/30 hover:border-[#D4AF37]'
+                      onClick={() => setTradeMode('long')}
+                      className={`px-3 py-1 rounded-md text-xs font-serif-hk font-black transition-colors cursor-pointer ${
+                        tradeMode === 'long'
+                          ? 'bg-[#10B981] text-[#041411]'
+                          : 'text-[#F4EFE6]/70 hover:text-[#FCEBB6]'
                       }`}
                     >
-                      {lot === 'ALL' ? '全倉/全沽' : `${lot} 股`}
+                      買升
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setTradeMode('short')}
+                      className={`px-3 py-1 rounded-md text-xs font-serif-hk font-black transition-colors cursor-pointer ${
+                        tradeMode === 'short'
+                          ? 'bg-[#E11D48] text-white'
+                          : 'text-[#F4EFE6]/70 hover:text-[#FECACA]'
+                      }`}
+                    >
+                      買跌
+                    </button>
+                  </div>
+
+                  {/* Lot Size Picker */}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10.5px] text-[#F4EFE6]/60">手數：</span>
+                    {([1, 5, 10, 'ALL'] as const).map((lot) => (
+                      <button
+                        key={String(lot)}
+                        type="button"
+                        onClick={() => setLotSize(lot)}
+                        className={`px-2 py-1 rounded-md text-[11px] font-sans-ui tabular-nums font-bold border transition-colors cursor-pointer ${
+                          lotSize === lot
+                            ? 'bg-[#D4AF37] text-[#14100A] border-[#FFF3C4]'
+                            : 'bg-[#081F19] text-[#F4EFE6]/80 border-[#D4AF37]/30 hover:border-[#D4AF37]'
+                        }`}
+                      >
+                        {lot === 'ALL' ? '全倉' : `${lot} 股`}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Order Buttons */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="text-right font-sans-ui tabular-nums text-[10.5px] mr-0.5">
+                      <div className="text-[#F4EFE6]/55">小計</div>
+                      <div className="font-bold text-[#FCEBB6]">
+                        {buyQty > 0 ? formatHKD(buyQty * selectedStock.price) : '$0'}
+                      </div>
+                    </div>
+                    {tradeMode === 'long' ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canBuySelected}
+                          onClick={() => onBuyStock(selectedStock.code, buyQty)}
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#10B981] hover:brightness-110 disabled:opacity-35 text-[#041411] transition-all cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          買入 {buyQty > 0 ? `${buyQty}股` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canSellSelected}
+                          onClick={() => onSellStock(selectedStock.code, sellQty)}
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#E11D48] hover:brightness-110 disabled:opacity-35 text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          賣出 {sellQty > 0 ? `${sellQty}股` : ''}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canShortSelected}
+                          onClick={() => onShortStock(selectedStock.code, buyQty)}
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#E11D48] hover:brightness-110 disabled:opacity-35 text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          做空 {buyQty > 0 ? `${buyQty}股` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canCoverSelected}
+                          onClick={() => onCoverShort(selectedStock.code, coverQty)}
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#D4AF37] hover:brightness-110 disabled:opacity-35 text-[#14100A] transition-all cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          平空 {coverQty > 0 ? `${coverQty}股` : ''}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2 flex-wrap">
-                  <div className="text-right font-sans-ui tabular-nums text-[10.5px] mr-1">
-                    <div className="text-[#F4EFE6]/55">預估金額</div>
-                    <div className="font-bold text-[#FCEBB6]">
-                      {buyQty > 0 ? formatHKD(buyQty * selectedStock.price) : '$0'}
-                    </div>
+                {/* Compact Short Position Stats Strip (shown when holding a short on selected stock) */}
+                {selectedShort && selectedShort.shares > 0 && (
+                  <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-3 text-[11px] font-sans-ui tabular-nums text-[#F4EFE6]/85">
+                    <span className="px-2 py-0.5 rounded bg-[#E11D48]/25 border border-[#E11D48]/50 text-[#FECACA] font-bold">
+                      空 {selectedShort.shares} 股
+                    </span>
+                    <span>
+                      均價 <strong className="text-[#FCEBB6]">{formatHKD(Math.round(selectedShort.avgEntryPrice))}</strong>
+                    </span>
+                    <span>
+                      盈虧{' '}
+                      <strong style={{ color: selectedShortPnl >= 0 ? UP_COLOR : DOWN_COLOR }}>
+                        {selectedShortPnl >= 0 ? '+' : ''}
+                        {formatHKD(selectedShortPnl)}
+                      </strong>
+                    </span>
+                    <span>
+                      爆倉 <strong className="text-[#FB7185]">{formatHKD(selectedShortLiqPrice)}</strong>
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={!canBuySelected}
-                    onClick={() => onBuyStock(selectedStock.code, buyQty)}
-                    className="px-4 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#10B981] hover:brightness-110 disabled:opacity-35 text-[#041411] transition-all cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    買入 {buyQty > 0 ? `${buyQty}股` : ''}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canSellSelected}
-                    onClick={() => onSellStock(selectedStock.code, sellQty)}
-                    className="px-4 py-1.5 rounded-lg text-xs font-serif-hk font-black bg-[#E11D48] hover:brightness-110 disabled:opacity-35 text-white transition-all cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    沽出 {sellQty > 0 ? `${sellQty}股` : ''}
-                  </button>
-                </div>
+                )}
               </div>
             </div>
           )}

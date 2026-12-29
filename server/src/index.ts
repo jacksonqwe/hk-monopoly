@@ -44,20 +44,43 @@ const io = new Server(server, {
 });
 
 const roomManager = new RoomManager((roomId, state) => {
-  io.to(roomId).emit('room_state', state);
+  const room = roomManager.getRoom(roomId);
+  if (!room) {
+    io.to(roomId).emit('room_state', state);
+    return;
+  }
+  const sentSockets = new Set<string>();
+  for (const [playerId, socketId] of room.getSocketEntries()) {
+    const sock = io.sockets.sockets.get(socketId);
+    if (sock && sock.rooms.has(roomId)) {
+      sock.emit('room_state', room.getStateForPlayer(playerId));
+      sentSockets.add(socketId);
+    }
+  }
+  // Any spectator sockets in the room receive sanitized state with no private holdings
+  const roomSockets = io.sockets.adapter.rooms.get(roomId);
+  if (roomSockets) {
+    for (const sid of roomSockets) {
+      if (!sentSockets.has(sid)) {
+        io.to(sid).emit('room_state', room.getStateForPlayer(undefined));
+      }
+    }
+  }
 });
 
 io.on('connection', (socket) => {
   socket.on(
     'create_room',
     (
-      payload: { name: string; emblem?: PawnEmblem },
+      payload: { name: string; emblem?: PawnEmblem; mascotId?: unknown; accentColor?: unknown },
       callback?: (res: { ok: boolean; roomId?: string; playerId?: string; state?: unknown; error?: string }) => void
     ) => {
       try {
         const { room, playerId } = roomManager.createRoom({
           name: payload?.name || '房主',
           emblem: payload?.emblem || 'crown',
+          mascotId: payload?.mascotId,
+          accentColor: payload?.accentColor,
           socketId: socket.id,
         });
         socket.join(room.state.roomId);
@@ -77,7 +100,7 @@ io.on('connection', (socket) => {
   socket.on(
     'join_room',
     (
-      payload: { roomId: string; name: string; emblem?: PawnEmblem },
+      payload: { roomId: string; name: string; emblem?: PawnEmblem; mascotId?: unknown; accentColor?: unknown },
       callback?: (res: { ok: boolean; roomId?: string; playerId?: string; state?: unknown; error?: string }) => void
     ) => {
       const code = (payload?.roomId || '').trim().toUpperCase();
@@ -91,6 +114,8 @@ io.on('connection', (socket) => {
         id: playerId,
         name: payload?.name || '玩家',
         emblem: payload?.emblem,
+        mascotId: payload?.mascotId,
+        accentColor: payload?.accentColor,
         socketId: socket.id,
       });
       if (!result.ok) {
@@ -150,10 +175,32 @@ io.on('connection', (socket) => {
   socket.on('rejoin_room', handleRejoin);
   socket.on('reconnect_room', handleRejoin);
 
-  socket.on('select_emblem', (payload: { roomId: string; playerId: string; emblem: PawnEmblem }) => {
-    const room = roomManager.getRoom(payload.roomId);
-    room?.selectEmblem(payload.playerId, payload.emblem);
+  socket.on('select_emblem', (payload: { roomId: string; playerId?: string; emblem: PawnEmblem }) => {
+    const room = roomManager.getRoom(payload?.roomId || '');
+    if (!room) return;
+    const authPlayerId = room.getPlayerIdBySocket(socket.id);
+    if (!authPlayerId) return;
+    room.selectEmblem(authPlayerId, payload.emblem);
   });
+
+  socket.on(
+    'select_mascot',
+    (
+      payload: { roomId: string; targetPlayerId?: string; mascotId?: unknown; accentColor?: unknown },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload?.roomId || '');
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return callback?.({ ok: false, error: '未認證玩家' });
+      const res = room.selectMascot(authPlayerId, {
+        targetPlayerId: payload?.targetPlayerId,
+        mascotId: payload?.mascotId,
+        accentColor: payload?.accentColor,
+      });
+      callback?.(res);
+    }
+  );
 
   socket.on(
     'add_bot',
@@ -369,6 +416,138 @@ io.on('connection', (socket) => {
   );
 
   socket.on(
+    'short_stock',
+    (
+      payload: { roomId: string; playerId: string; code: string; shares: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.openShort(payload.playerId, payload.code, payload.shares));
+    }
+  );
+
+  socket.on(
+    'cover_short',
+    (
+      payload: { roomId: string; playerId: string; code: string; shares: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.closeShort(payload.playerId, payload.code, payload.shares));
+    }
+  );
+
+  // --- Manual Debt & Liquidation ---
+  socket.on(
+    'debt_sell_stock',
+    (
+      payload: { roomId: string; playerId: string; stockId: string; qty: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtSellStock(payload.playerId, payload.stockId, payload.qty));
+    }
+  );
+
+  socket.on(
+    'debt_close_short',
+    (
+      payload: { roomId: string; playerId: string; stockId: string; qty: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtCloseShort(payload.playerId, payload.stockId, payload.qty));
+    }
+  );
+
+  socket.on(
+    'debt_sell_house',
+    (
+      payload: { roomId: string; playerId: string; tileId: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtSellHouse(payload.playerId, payload.tileId));
+    }
+  );
+
+  socket.on(
+    'sell_property',
+    (
+      payload: { roomId: string; playerId: string; tileId: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.sellProperty(payload.playerId, payload.tileId));
+    }
+  );
+
+  socket.on(
+    'debt_sell_property',
+    (
+      payload: { roomId: string; playerId: string; tileId: number },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtSellProperty(payload.playerId, payload.tileId));
+    }
+  );
+
+  socket.on(
+    'debt_settle',
+    (
+      payload: { roomId: string; playerId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtSettle(payload.playerId));
+    }
+  );
+
+  socket.on(
+    'debt_declare_bankrupt',
+    (
+      payload: { roomId: string; playerId: string },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      callback?.(room.debtDeclareBankrupt(payload.playerId));
+    }
+  );
+
+  // Ephemeral, volatile per-player cursor gaze relay (~10 Hz, server-authenticated playerId)
+  let lastCursorEmitAt = 0;
+  socket.on(
+    'cursor_look',
+    (payload: { roomId: string; nx: number; ny: number }) => {
+      if (!payload?.roomId) return;
+      const now = Date.now();
+      if (now - lastCursorEmitAt < 90) return;
+      const room = roomManager.getRoom(payload.roomId);
+      if (!room) return;
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return;
+      lastCursorEmitAt = now;
+      const nx = Math.max(-1, Math.min(1, Number(payload.nx) || 0));
+      const ny = Math.max(-1, Math.min(1, Number(payload.ny) || 0));
+      socket.to(room.state.roomId).volatile.emit('cursor_look', {
+        playerId: authPlayerId,
+        nx,
+        ny,
+      });
+    }
+  );
+
+  socket.on(
     'market_ready',
     (
       payload: { roomId: string; playerId: string },
@@ -394,6 +573,74 @@ io.on('connection', (socket) => {
   );
 
   // --- Gated Admin / QA Commands (Dev Mode OR ADMIN_SECRET) ---
+  socket.on(
+    'duel_offer_action',
+    (
+      payload: {
+        roomId: string;
+        action: 'CHALLENGE' | 'SKIP';
+        opponentId?: string;
+        gameId?: unknown;
+        stake?: number;
+      },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload?.roomId || '');
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return callback?.({ ok: false, error: '未認證玩家' });
+      callback?.(
+        room.duelOfferAction(authPlayerId, {
+          action: payload.action,
+          opponentId: payload.opponentId,
+          stake: payload.stake,
+        })
+      );
+    }
+  );
+
+  socket.on(
+    'duel_respond',
+    (
+      payload: { roomId: string; accept: boolean },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload?.roomId || '');
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return callback?.({ ok: false, error: '未認證玩家' });
+      callback?.(room.duelRespond(authPlayerId, Boolean(payload?.accept)));
+    }
+  );
+
+  socket.on(
+    'duel_practice_ready',
+    (
+      payload: { roomId: string; ready: boolean },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload?.roomId || '');
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return callback?.({ ok: false, error: '未認證玩家' });
+      callback?.(room.duelPracticeReady(authPlayerId, Boolean(payload?.ready)));
+    }
+  );
+
+  socket.on(
+    'duel_action',
+    (
+      payload: { roomId: string; data?: Record<string, unknown> },
+      callback?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const room = roomManager.getRoom(payload?.roomId || '');
+      if (!room) return callback?.({ ok: false, error: '找不到房間' });
+      const authPlayerId = room.getPlayerIdBySocket(socket.id);
+      if (!authPlayerId) return callback?.({ ok: false, error: '未認證玩家' });
+      callback?.(room.duelSubmitAction(authPlayerId, payload?.data ?? {}));
+    }
+  );
+
   socket.on(
     'admin_command',
     (

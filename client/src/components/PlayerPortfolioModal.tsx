@@ -7,9 +7,13 @@ import {
   COLOR_GROUP_NAMES,
   formatHKD,
   getBuildEligibility,
+  getPassingTollAmount,
+  getPropertyResaleValue,
+  getWeeklyPropertyIncome,
+  resolvePlayerMascotId,
 } from '@shared/boardData';
 import { BoardTileData, PlayerState, PropertyColorGroup, PropertyState, RoomState } from '@shared/types';
-import { ChessPawnSvg } from './SvgIcons';
+import { TycoonMascot } from './TycoonMascot';
 
 interface PlayerPortfolioModalProps {
   player: PlayerState | null;
@@ -136,10 +140,16 @@ export const PlayerPortfolioModal: React.FC<PlayerPortfolioModalProps> = ({
           <div className="px-4 py-3 border-b border-[#D4AF37]/25 bg-gradient-to-r from-[#0C2B22] to-[#071A14] flex items-center justify-between">
             <div className="flex items-center gap-2.5 min-w-0">
               <div
-                className="w-9 h-9 rounded-full bg-[#F4EFE6] flex items-center justify-center shrink-0"
-                style={{ border: `2.5px solid ${player.color}`, boxShadow: `0 0 12px ${player.color}66` }}
+                className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
+                style={{ border: `2px solid ${player.color}`, boxShadow: `0 0 12px ${player.color}66` }}
               >
-                <ChessPawnSvg emblem={player.emblem} color={player.color} className="w-5 h-5" />
+                <TycoonMascot
+                  playerId={player.id}
+                  mascotId={resolvePlayerMascotId(player.mascotId, player.seatIndex)}
+                  accentColor={player.color}
+                  sizePx={36}
+                  interactive={false}
+                />
               </div>
               <div className="min-w-0">
                 <div className="font-serif-hk font-black text-base text-[#FCEBB6] truncate">
@@ -202,9 +212,8 @@ export const PlayerPortfolioModal: React.FC<PlayerPortfolioModalProps> = ({
                   {/* Stations */}
                   <div className="divide-y divide-white/[0.05]">
                     {bucket.ownedItems.map(({ tile, prop, currentRent }) => {
-                      const levelText = prop.mortgaged
-                        ? '按揭中'
-                        : prop.houses >= 5
+                      const levelText =
+                        prop.houses >= 5
                           ? '五星酒店'
                           : prop.houses > 0
                             ? `Lv.${prop.houses} 洋房`
@@ -227,33 +236,47 @@ export const PlayerPortfolioModal: React.FC<PlayerPortfolioModalProps> = ({
                             }}
                             className="flex-1 flex items-center justify-between gap-2 text-left min-w-0 cursor-pointer"
                           >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <MapPin className="w-3.5 h-3.5 text-[#D4AF37]/70 group-hover:text-[#FCEBB6] shrink-0" />
-                              <span className="font-serif-hk font-bold text-xs text-[#FAF7F0] group-hover:text-[#FCEBB6] truncate">
-                                {tile.name}
+                          <div className="flex items-center gap-2 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 text-[#D4AF37]/70 group-hover:text-[#FCEBB6] shrink-0" />
+                            <span className="font-serif-hk font-bold text-xs text-[#FAF7F0] group-hover:text-[#FCEBB6] truncate">
+                              {tile.name}
+                            </span>
+                            {player.inJail && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-700/80 text-slate-200 shrink-0">
+                                坐監停租
                               </span>
+                            )}
                               <span
                                 className={`text-[9.5px] px-1.5 py-0.5 rounded font-sans-ui font-semibold shrink-0 ${
-                                  prop.mortgaged
-                                    ? 'bg-slate-700/70 text-slate-300'
-                                    : prop.houses >= 5
-                                      ? 'bg-[#D4AF37]/30 text-[#FCEBB6] border border-[#D4AF37]/60'
-                                      : prop.houses > 0
-                                        ? 'bg-[#2E7D5B]/35 text-[#6EE7B7]'
-                                        : 'bg-white/10 text-[#F4EFE6]/70'
+                                  prop.houses >= 5
+                                    ? 'bg-[#D4AF37]/30 text-[#FCEBB6] border border-[#D4AF37]/60'
+                                    : prop.houses > 0
+                                      ? 'bg-[#2E7D5B]/35 text-[#6EE7B7]'
+                                      : 'bg-white/10 text-[#F4EFE6]/70'
                                 }`}
                               >
                                 {levelText}
                               </span>
                             </div>
-                            <div className="text-right shrink-0 font-sans-ui tabular-nums">
+                            <div className="text-right shrink-0 font-sans-ui tabular-nums flex items-center gap-2 text-[10px]">
                               {tile.type === 'utility' ? (
-                                <span className="text-[10px] text-[#E8C663]">骰點 × {bucket.isMonopoly ? 100 : 40}</span>
+                                <span className="text-[#E8C663] font-semibold">骰×{bucket.isMonopoly ? 100 : 40}</span>
                               ) : (
-                                <span className="text-[11px] font-semibold text-[#E8C663]">
+                                <span className="font-semibold text-[#E8C663]">
                                   租 {formatHKD(currentRent)}
                                 </span>
                               )}
+                              {tile.type === 'property' && prop.houses >= 1 && (
+                                <span className="text-[#F4EFE6]/70">
+                                  過路 {formatHKD(getPassingTollAmount(tile, prop.houses, bucket.isMonopoly))}
+                                </span>
+                              )}
+                              <span className="text-[#6EE7B7]">
+                                週息 +{formatHKD(getWeeklyPropertyIncome(tile, prop.houses))}
+                              </span>
+                              <span className="text-[#F4EFE6]/45">
+                                賣 {formatHKD(getPropertyResaleValue(tile, prop.houses))}
+                              </span>
                             </div>
                           </button>
 

@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, Sparkles } from 'lucide-react';
 import { CardRevealPayload } from '@shared/types';
+import { CardAnimation } from './CardAnimation';
+import { TycoonMascot } from './TycoonMascot';
 
 interface CardRevealOverlayProps {
   roomId: string;
@@ -401,19 +403,23 @@ export const CardRevealOverlay: React.FC<CardRevealOverlayProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1E1B18]/[0.06] border border-[#1E1B18]/10 text-[11px] font-serif-hk font-bold">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full border border-black/25 shrink-0"
-                      style={{ backgroundColor: activeCard.recipientColor }}
+                  <div className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-[#1E1B18]/[0.06] border border-[#1E1B18]/12 text-[11px] font-serif-hk font-bold">
+                    <TycoonMascot
+                      playerId={activeCard.recipientId}
+                      mascotId={activeCard.recipientMascotId ?? 'tycoon'}
+                      accentColor={activeCard.recipientColor}
+                      sizePx={20}
+                      interactive={false}
                     />
                     <span>{activeCard.recipientName} 獲得</span>
                   </div>
                 </div>
 
-                {/* 2. Centerpiece Bespoke Inline SVG Medallion */}
+                {/* 2. Centerpiece Bespoke Inline SVG Medallion + Themed Hong Kong Micro-Animation */}
                 <div className="flex items-center justify-center my-1">
                   <CardMedallionSvg iconKey={activeCard.iconKey} category={activeCard.category} />
                 </div>
+                <CardAnimation card={activeCard} />
 
                 {/* 3. Title + Gold Divider + Description */}
                 <div className="text-center px-1">

@@ -1,3 +1,18 @@
+import type { MascotId } from './mascots';
+import type { DuelState } from './duel';
+export type { MascotId } from './mascots';
+export type {
+  DuelGameId,
+  DuelGameMeta,
+  DuelMiniCandle,
+  DuelPublicData,
+  DuelStage,
+  DuelState,
+  FishPrawnCrabSymbol,
+  MemoryIconId,
+  RpsChoice,
+} from './duel';
+
 export type PropertyColorGroup =
   | 'central_core'
   | 'hki_west'
@@ -80,7 +95,7 @@ export interface BoardTileData {
   taxAmount?: number;
   rents?: [number, number, number, number, number, number]; // [base, 1H, 2H, 3H, 4H, Hotel]
   houseCost?: number;
-  mortgageValue?: number;
+  resaleValue?: number;
 }
 
 export type PawnEmblem = 'crown' | 'rook' | 'knight' | 'bishop';
@@ -178,7 +193,6 @@ export interface PropertyState {
   tileId: number;
   ownerId: string;
   houses: number; // 0..4, 5 = hotel
-  mortgaged: boolean;
 }
 
 // --- Phase 2 & Calendar: Special Items & Live Auction ---
@@ -338,6 +352,18 @@ export interface StockHolding {
   avgCost: number;
 }
 
+export interface ShortPosition {
+  shares: number;
+  avgEntryPrice: number;
+}
+
+export interface StockFlashEvent {
+  id: string;
+  headline: string;
+  tone: 'emerald' | 'crimson' | 'gold';
+  timestamp: number;
+}
+
 export interface MarketNewsEvent {
   id: string;
   headline: string;
@@ -351,6 +377,7 @@ export interface PlayerState {
   name: string;
   emblem: PawnEmblem;
   color: string;
+  mascotId?: MascotId;
   cash: number;
   position: number;
   lastTileId: number | null;
@@ -364,6 +391,9 @@ export interface PlayerState {
   connected: boolean;
   seatIndex: number; // 0..3
   holdings: Record<string, StockHolding>;
+  shortPositions?: Record<string, ShortPosition>;
+  netWorth?: number;
+  stars: number;
   inventory: InventoryItem[];
   insiderTip: InsiderTipInfo | null;
 }
@@ -402,6 +432,7 @@ export interface CardRevealPayload {
   recipientId: string;
   recipientName: string;
   recipientColor: string;
+  recipientMascotId?: MascotId;
   category: 'CHANCE' | 'FATE' | 'SKILL';
   title: string;
   description: string;
@@ -429,6 +460,123 @@ export interface LandingFeedbackPayload {
   timestamp: number;
 }
 
+export interface StarStationState {
+  tileId: number;
+}
+
+export interface TargetStationState {
+  tileId: number;
+  reward: number;
+  unclaimedDays: number;
+  claimedToday: boolean;
+}
+
+export type CashBannerEvent =
+  | {
+      id: string;
+      kind: 'rent_paid';
+      stationName: string;
+      counterpartyName: string;
+      amount: number;
+      isToll?: boolean;
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'rent_received';
+      stationName: string;
+      counterpartyName: string;
+      amount: number;
+      isToll?: boolean;
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'rent_spectator';
+      stationName: string;
+      payerName: string;
+      landlordName: string;
+      amount: number;
+      isToll?: boolean;
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'rent_waived';
+      stationName: string;
+      payerName: string;
+      landlordName: string;
+      role: 'payer' | 'landlord' | 'spectator';
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'rent_owner_jailed';
+      stationName: string;
+      payerName: string;
+      landlordName: string;
+      role: 'payer' | 'landlord' | 'spectator';
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'bounty_claimed';
+      stationName: string;
+      playerName: string;
+      amount: number;
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'star_claimed';
+      stationName: string;
+      playerName: string;
+      starsAwarded: number;
+      totalStars: number;
+      startedAt: number;
+      endsAt: number;
+    }
+  | {
+      id: string;
+      kind: 'monday_payout';
+      week: number;
+      salary: number;
+      propertyIncome: number;
+      dividend: number;
+      total: number;
+      inJailFrozen?: boolean;
+      starSpawnNote?: string;
+      startedAt: number;
+      endsAt: number;
+    };
+
+export interface DayTransitionState {
+  id: string;
+  week: number;
+  dayOfWeek: number;
+  label: string;
+  tag: string;
+  subNote?: string;
+  startedAt: number;
+  endsAt: number;
+}
+
+export interface PendingDebtState {
+  debtorId: string;
+  amountOwed: number;
+  creditorId: string | null; // null = bank / treasury
+  reason: string;            // short tag e.g. '租金', '稅項', '卡費'
+  deadlineAt: number;        // Date.now() + 60_000
+  raisedCash: number;        // cash raised during this resolution
+  continueAction: 'advance_turn' | 'resume_turn';
+}
+
 export interface RoomState {
   roomId: string;
   hostId: string;
@@ -442,9 +590,12 @@ export interface RoomState {
   turnDurationMs: number;
   pendingAction: PendingAction | null;
   pendingPathChoice: PendingPathChoice | null;
+  pendingDebt?: PendingDebtState | null;
   upgradedThisLanding: boolean;
   pendingExtraRoll?: boolean;
   winnerId: string | null;
+  winReason?: 'STARS' | 'BANKRUPTCY' | null;
+  targetStarsToWin: number;
   lastMove: MoveAnimationPayload | null;
   lastToast: ToastEvent | null;
   recentDeltas: CashDeltaEvent[];
@@ -458,11 +609,19 @@ export interface RoomState {
   lastAuctionOutcome: AuctionOutcome | null;
   stocks: Record<string, StockState>;
   lastMarketNews: MarketNewsEvent | null;
+  stockFlashes?: StockFlashEvent[];
   marketSession: MarketSessionState | null;
   // Daily Calendar & Scheduled Events
   dayNumber: number; // starts at 1
   weekNumber: number; // starts at 1
   dayOfWeek: number; // 1 = 星期一 ... 7 = 星期日
+  dayTransition?: DayTransitionState | null;
+  cashBannerEvent?: CashBannerEvent | null;
+  starStation?: StarStationState | null;
+  starRespawnDay?: number | null;
+  lastStarTileId?: number | null;
+  targetStation?: TargetStationState | null;
+  activeDuel?: DuelState | null;
 }
 
 export type AdminActionType =
@@ -475,6 +634,7 @@ export type AdminActionType =
   | 'TRIGGER_CARD'
   | 'TRIGGER_AUCTION'
   | 'END_AUCTION'
+  | 'START_DUEL'
   | 'SET_CASH'
   | 'EDIT_PROPERTY'
   | 'FORCE_NEXT_TURN';

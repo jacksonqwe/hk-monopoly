@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Hammer, HelpCircle, Landmark, Sparkles, X } from 'lucide-react';
-import { COLOR_GROUP_HEX, formatHKD, getTileById } from '@shared/boardData';
+import {
+  COLOR_GROUP_HEX,
+  formatHKD,
+  getPassingTollAmount,
+  getPropertyRent,
+  getTileById,
+  getWeeklyPropertyIncome,
+} from '@shared/boardData';
 import { PendingAction, PropertyState } from '@shared/types';
 
 interface ActionModalProps {
@@ -62,10 +69,36 @@ export const ActionModal: React.FC<ActionModalProps> = ({
         </div>
 
         <div className="mt-2.5 flex items-center justify-between text-xs px-1">
-          <span className="text-[#1E1B18]/70">認購價</span>
+          <span className="text-[#1E1B18]/70">地價</span>
           <span className="font-sans-ui tabular-nums font-bold text-base text-[#1E1B18]">
             {formatHKD(pendingAction.price ?? tile.price ?? 0)}
           </span>
+        </div>
+
+        {/* Compact Key Stats Strip: 租金 | 過路 | 週息 */}
+        <div className="mt-2 grid grid-cols-3 gap-1 rounded bg-[#1E1B18]/[0.05] border border-[#C5A059]/35 px-1.5 py-1 text-center font-sans-ui tabular-nums text-[10.5px]">
+          <div>
+            <div className="text-[9px] text-[#1E1B18]/55">租金</div>
+            <div className="font-bold text-[#1E1B18]">
+              {tile.type === 'utility'
+                ? '×40'
+                : tile.type === 'mtr'
+                  ? '$250'
+                  : formatHKD(getPropertyRent(tile, 0, false))}
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] text-[#1E1B18]/55">起屋過路</div>
+            <div className="font-bold text-[#1E1B18]/75">
+              {tile.type === 'property' ? formatHKD(getPassingTollAmount(tile, 1, false)) : '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] text-[#1E1B18]/55">週息</div>
+            <div className="font-bold text-[#2E7D5B]">
+              +{formatHKD(getWeeklyPropertyIncome(tile, 0))}
+            </div>
+          </div>
         </div>
 
         {isMyTurn ? (
