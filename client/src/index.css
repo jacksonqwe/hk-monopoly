@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #0E2A22;
+    color: #F4EFE6;
+  }
+}
+
+.font-serif-hk {
+  font-family: 'Noto Serif TC', Georgia, 'Times New Roman', serif;
+}
+
+.font-sans-ui {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Deep Emerald Felt Table with radial vignette & fine noise */
+.emerald-felt-bg {
+  background-color: #0E2A22;
+  background-image:
+    radial-gradient(ellipse at 50% 48%, rgba(26, 72, 58, 0.55) 0%, rgba(14, 42, 34, 0.85) 58%, rgba(6, 20, 16, 0.98) 100%),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.06'/%3E%3C/svg%3E");
+}
+
+/* Warm Ivory Paper Board Surface with subtle grain */
+.ivory-paper-bg {
+  background-color: #F4EFE6;
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(255, 252, 245, 0.65) 0%, rgba(235, 226, 210, 0.45) 100%),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
+}
+
+/* 3D CSS Dice */
+.dice-scene {
+  width: 44px;
+  height: 44px;
+  perspective: 320px;
+}
+
+.dice-cube {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dice-face {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  border-radius: 7px;
+  background: linear-gradient(145deg, #FAF7F0 0%, #EAE1D0 100%);
+  border: 1px solid #C5A059;
+  box-shadow: inset 0 0 6px rgba(30, 27, 24, 0.12);
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  padding: 6px;
+  gap: 2px;
+  backface-visibility: hidden;
+}
+
+.dice-pip {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #1E1B18;
+  align-self: center;
+  justify-self: center;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.5);
+}
+
+.dice-pip-red {
+  background: #A93226;
+}
+
+.dice-face-1 { transform: rotateY(0deg) translateZ(22px); }
+.dice-face-2 { transform: rotateY(90deg) translateZ(22px); }
+.dice-face-3 { transform: rotateX(90deg) translateZ(22px); }
+.dice-face-4 { transform: rotateX(-90deg) translateZ(22px); }
+.dice-face-5 { transform: rotateY(-90deg) translateZ(22px); }
+.dice-face-6 { transform: rotateY(180deg) translateZ(22px); }
+
+/* Board 11x11 Grid */
+.monopoly-grid {
+  display: grid;
+  grid-template-columns: 1.42fr repeat(9, 1fr) 1.42fr;
+  grid-template-rows: 1.42fr repeat(9, 1fr) 1.42fr;
+}
